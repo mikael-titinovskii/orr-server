@@ -1,5 +1,7 @@
 # orr-server
 
+![orr routing dashboard](docs/assets/routing.png)
+
 An OpenRouter routing proxy with a web dashboard: a Go API in `app/` and a React +
 TypeScript + Tailwind frontend in `web/`, shipped together as one Docker image.
 
