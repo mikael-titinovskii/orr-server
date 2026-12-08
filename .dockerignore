@@ -1,0 +1,18 @@
+# Allowlist build context for the deployable image (root Dockerfile). The Go
+# source, the frontend sources and the lockfile are the whole input; .env, the
+# database, .git, node_modules and the built dist never enter the context.
+
+*
+!Dockerfile
+!app/go.mod
+!app/go.sum
+!app/cmd/
+!app/internal/
+!web/package.json
+!web/pnpm-lock.yaml
+!web/pnpm-workspace.yaml
+!web/index.html
+!web/tsconfig.json
+!web/vite.config.ts
+!web/public/
+!web/src/

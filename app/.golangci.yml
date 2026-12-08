@@ -1,0 +1,67 @@
+version: "2"
+
+# orr — Go linters.
+#
+# nilaway (nil-safety) is NOT a golangci-lint linter in v2.7.x; add it
+# separately if wanted:
+#   go run go.uber.org/nilaway/cmd/nilaway ./...
+
+linters:
+  default: none
+  enable:
+    - errcheck       # unchecked errors
+    - gocritic       # bug / performance diagnostics
+    - staticcheck    # the SA/ST/QF rule set (incl. deprecations)
+    - unused         # dead code (the U1000 family)
+    - dupl           # copy-paste fragments
+    - funlen         # long functions
+    - gocognit       # cognitive complexity
+    - gocyclo        # cyclomatic complexity
+    - nestif         # deeply nested if statements
+
+  settings:
+    dupl:
+      threshold: 150
+    funlen:
+      lines: 120
+      statements: 80
+    gocognit:
+      min-complexity: 30
+    gocyclo:
+      min-complexity: 20
+    nestif:
+      min-complexity: 5
+    errcheck:
+      # Deferred Close/Remove on a best-effort path are conventionally ignored.
+      exclude-functions:
+        - (io.Closer).Close
+        - (io.ReadCloser).Close
+        - (io.WriteCloser).Close
+        - (*database/sql.Rows).Close
+        - (*database/sql.DB).Close
+        - (*database/sql.Tx).Rollback
+        - fmt.Fprint
+        - fmt.Fprintf
+        - fmt.Fprintln
+        - os.Remove
+        - os.RemoveAll
+
+  exclusions:
+    generated: lax
+    rules:
+      # Test files may be long and branchy; their structure is governed by
+      # REFACTOR.md § Test suite, not by the size/complexity linters.
+      - path: _test\.go
+        linters:
+          - funlen
+          - gocognit
+          - gocyclo
+          - nestif
+          - dupl
+
+issues:
+  # Report every linter on a line, not just the first (gocognit/gocyclo were
+  # hiding funlen on the same function declaration).
+  uniq-by-line: false
+  max-issues-per-linter: 0
+  max-same-issues: 0

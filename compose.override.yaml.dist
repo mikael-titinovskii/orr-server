@@ -1,0 +1,48 @@
+# Template for the personal local-development override.
+#
+# docker compose loads `compose.override.yaml` automatically when it exists, but
+# that file is per-developer and not committed. Copy this template to create
+# yours:
+#
+#     cp compose.override.yaml.dist compose.override.yaml
+#
+# The base file keeps Postgres on the compose network. The override below
+# publishes it on the host so `make api` (a native `orr serve`) and the Go tests
+# reach it without running the app in a container. The port avoids the usual 5432,
+# so a local Postgres does not collide.
+#
+# It also adds the dev UI: Vite in its own container, so `make up` serves the
+# whole stack. The container installs its own node_modules (a named volume)
+# because the host's carry Windows binaries, and it proxies /api to the API
+# service rather than localhost. Polling keeps HMR reliable across the Windows
+# bind mount. `make dev` (the native quick loop) needs this container stopped
+# first, since both bind 5173.
+services:
+  postgres:
+    ports:
+      - '5433:5432'
+
+  web:
+    image: node:22-alpine
+    working_dir: /app
+    command: sh -c "corepack enable && pnpm install --frozen-lockfile --config.strict-dep-builds=false && pnpm dev --host 0.0.0.0 --port 5173"
+    environment:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      ORR_API_TARGET: http://app:8788
+      ORR_VITE_POLL: '1'
+    volumes:
+      - ./web:/app
+      - web_node_modules:/app/node_modules
+    ports:
+      - '127.0.0.1:5173:5173'
+    depends_on:
+      - app
+    healthcheck:
+      test: ['CMD-SHELL', 'wget -q -O /dev/null http://127.0.0.1:5173/ || exit 1']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+volumes:
+  web_node_modules:

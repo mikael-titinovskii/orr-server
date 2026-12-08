@@ -1,0 +1,24 @@
+# dependencies / build output
+node_modules/
+web/dist/
+dist/
+app/bin/
+
+# local runtime state
+.data/
+.ffm-*.png
+.eslintcache
+
+# local secrets and config
+.env
+.env.*
+!.env.example
+# personal compose override; commit compose.override.yaml.dist as the template
+compose.override.yaml
+
+# editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+

@@ -1,0 +1,39 @@
+@import "tailwindcss";
+
+/* Dark theme tokens. Tailwind v4 turns each --color-* into utilities
+   (bg-surface, text-muted, border-line, ...). */
+@theme {
+  --color-surface: #0b0d12;
+  --color-raised: #12151c;
+  --color-line: #222732;
+  --color-muted: #7c869b;
+  --color-ink: #e6e9f0;
+  --color-accent: #5b9dff;
+  --color-danger: #ff5f5f;
+  --color-warn: #ffd75f;
+
+  /* Key colours. The palette's names are what the API stores (lib/keyColors.ts
+     maps them back), so these tokens are the single place a key colour is
+     spelled out. */
+  --color-key-blue: #5b9dff;
+  --color-key-teal: #5fd7ff;
+  --color-key-green: #66e766;
+  --color-key-amber: #ffd75f;
+  --color-key-red: #ff5f5f;
+  --color-key-pink: #ff7ab6;
+  --color-key-purple: #b18cff;
+  --color-key-gray: #8b95a7;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-surface);
+  color: var(--color-ink);
+  font: 14px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}

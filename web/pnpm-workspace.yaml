@@ -1,0 +1,6 @@
+packages:
+  - "."
+
+# esbuild needs its postinstall to place the binary.
+onlyBuiltDependencies:
+  - esbuild

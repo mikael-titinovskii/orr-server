@@ -1,0 +1,18 @@
+# Production-shaped local stack for `make lean-api-ui`: the API built by
+# docker/app.Dockerfile as usual, and the UI built once and served by nginx
+# (web/nginx.conf) instead of the Vite dev server.
+#
+# Used with `-f compose.yaml -f compose.lean.yaml`, which also skips
+# compose.override.yaml: no HMR, no published database, no Node process at rest.
+# Project name and the API port come from compose.yaml.
+
+services:
+  web:
+    build:
+      context: ./web
+      dockerfile: ../docker/web.Dockerfile
+    ports:
+      - '127.0.0.1:5173:80'
+    depends_on:
+      - app
+    restart: unless-stopped

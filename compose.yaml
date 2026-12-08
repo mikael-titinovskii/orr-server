@@ -1,0 +1,58 @@
+# orr-server stack: the routing API and PostgreSQL.
+#
+# Guardrails run in-process inside the API (the NeMo-free engine), so there is no
+# guardrails service: the API image carries no Python and needs no sidecar.
+#
+# This is the production-shaped base file. Only the API is published, on
+# 127.0.0.1:8788. Postgres stays on the compose network;
+# compose.override.yaml publishes it for local development.
+#
+# Credentials come from app/.env (env_file) and the environment block below,
+# which wins over it — that is what re-points the API at the compose network.
+name: orr-server
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: orr
+      POSTGRES_USER: orr
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-orr}
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -d orr -U orr']
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    volumes:
+      # PostgreSQL 18 keeps PGDATA under /var/lib/postgresql/<major>/docker, so the
+      # volume is mounted one level above the data directory.
+      - postgres_data:/var/lib/postgresql
+
+  app:
+    build:
+      context: .
+      dockerfile: docker/app.Dockerfile
+    env_file:
+      # The OpenRouter key lives here; absent in CI, where the environment block
+      # carries everything the container needs to start.
+      - path: ./app/.env
+        required: false
+    environment:
+      ORR_LISTEN: 0.0.0.0:8788
+      ORR_GUARDRAILS: "on"
+      ORR_DATABASE_URL: postgres://orr:${POSTGRES_PASSWORD:-orr}@postgres:5432/orr?sslmode=disable
+      ORR_DATA_DIR: /data
+    ports:
+      - "127.0.0.1:8788:8788"
+    volumes:
+      - orr_data:/data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  orr_data:

@@ -1,0 +1,1295 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "orr Management API",
+    "version": "1.7.0",
+    "description": "Manage the running orr proxy. Sign in with POST /api/v2/session; the orr_user cookie it sets is required on every management route except session. The two guardrails routes are no exception; a signed-in caller sees only the keys it has claimed. Every key-scoped read and write also takes ?key=<salted hash>: a key you have claimed in Settings -> Keys. An empty or foreign key is refused, and an empty key never means 'all keys'. ORR reads OPENROUTER_API_KEY from environment/dotenv configuration for upstream operations. Responses are not cached. No prompts, keys, or request/response bodies are exposed. OpenRouter passthrough remains under /v1/*."
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "The running orr listener"
+    }
+  ],
+  "security": [
+    {
+      "sessionCookie": []
+    }
+  ],
+  "tags": [
+    {
+      "name": "Management"
+    }
+  ],
+  "paths": {
+    "/api/v2/stats": {
+      "get": {
+        "operationId": "getStats",
+        "summary": "Read inference statistics",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource or model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "description": "Aggregates use the existing bounded recent-record window. Missing measurements are null; known counts may be zero. Management requests do not count as inference.",
+        "parameters": [
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Salted hash of a key you have claimed. Identifies the scope the read or write belongs to."
+          }
+        ]
+      }
+    },
+    "/api/v2/user-stats": {
+      "get": {
+        "operationId": "getUserStats",
+        "summary": "Read statistics for the signed-in user",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Stats"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first."
+          },
+          "405": {
+            "description": "Method not allowed."
+          }
+        },
+        "description": "Sums in-flight, request counts and daily totals across every key the signed-in user has claimed. Per-key averages are null: separate rings cannot be averaged without misstating them."
+      }
+    },
+    "/api/v2/models": {
+      "get": {
+        "operationId": "listModels",
+        "summary": "List known models and providers",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Models"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource or model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/models/catalog": {
+      "get": {
+        "operationId": "listModelCatalog",
+        "summary": "List configured models with their upstream metadata",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ModelCatalog"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Sign in first."
+          },
+          "405": {
+            "description": "Method not allowed."
+          }
+        },
+        "description": "Lists the models in OpenRouter's latest public daily top 50 with their provider count, a 30-day provider-count trend from the dthinkr/openrouter-uptime archive, their catalog age, and their share of that day's public token traffic from OpenRouter's rankings dataset. While the ranking is still loading the payload keeps every configured model unfiltered."
+      }
+    },
+    "/api/v2/models/refresh": {
+      "post": {
+        "operationId": "refreshModels",
+        "summary": "Add the full upstream catalog to the model list",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "added": {
+                      "type": "integer",
+                      "description": "How many models the refresh added to the routing table."
+                    },
+                    "models": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The upstream catalog could not be fetched.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Another refresh is already running and the shared slot was still busy after the wait.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "description": "No body. Fetches the full upstream catalog and adds every model the routing table does not yet hold, in one write. The catalog is shared, not key-scoped. Uses a 20-second upstream timeout. This refresh and the provider-order refresh share one instance-wide slot: a caller waits up to 2 seconds for it and is refused with 429 if it is still busy, so neither can fan out into a burst of OpenRouter requests."
+      }
+    },
+    "/api/v2/model": {
+      "get": {
+        "operationId": "getModel",
+        "summary": "Read a model?s routing state",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource or model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+/.+$"
+            },
+            "example": "author/model",
+            "description": "An already known model ID. URL-encode it as a query parameter."
+          }
+        ]
+      }
+    },
+    "/api/v2/pin": {
+      "put": {
+        "operationId": "setManualPin",
+        "summary": "Set and persist a manual provider pin",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource or model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Could not persist the pin.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Body exceeds 4 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Expected application/json.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+/.+$"
+            },
+            "example": "author/model",
+            "description": "An already known model ID. URL-encode it as a query parameter."
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Salted hash of a key you have claimed. Identifies the scope the read or write belongs to."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "description": "Maximum 4 KiB. Unknown fields and trailing JSON are rejected.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Pin"
+              },
+              "example": {
+                "provider": "fireworks"
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "clearManualPin",
+        "summary": "Clear the manual override and restore automatic routing",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Model"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource or model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Could not persist the pin.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+/.+$"
+            },
+            "example": "author/model",
+            "description": "An already known model ID. URL-encode it as a query parameter."
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Salted hash of a key you have claimed. Identifies the scope the read or write belongs to."
+          }
+        ]
+      }
+    },
+    "/api/v2/refresh": {
+      "post": {
+        "operationId": "refreshProviders",
+        "summary": "Refresh provider order in the background",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "202": {
+            "description": "Job accepted; poll Location.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Relative URL of the job resource."
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource or model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another management job is running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is shutting down.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+/.+$"
+            },
+            "example": "author/model",
+            "description": "An already known model ID. URL-encode it as a query parameter."
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Salted hash of a key you have claimed. Identifies the scope the read or write belongs to."
+          }
+        ],
+        "description": "No body. Uses a 30-second upstream timeout. Preserves manual pins in the refreshed order. Upstream, persistence, and revision-conflict failures produce a failed job. Shares one instance-wide refresh slot with the model-list refresh: it waits up to 2 seconds for the slot and fails if it is still busy."
+      }
+    },
+    "/api/v2/benchmarks": {
+      "post": {
+        "operationId": "benchmarkProviders",
+        "summary": "Benchmark providers and apply ranking",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "202": {
+            "description": "Job accepted; poll Location.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            },
+            "headers": {
+              "Location": {
+                "schema": {
+                  "type": "string"
+                },
+                "description": "Relative URL of the job resource."
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource or model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Another management job is running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Server is shutting down.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "model",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[^/]+/.+$"
+            },
+            "example": "author/model",
+            "description": "An already known model ID. URL-encode it as a query parameter."
+          },
+          {
+            "name": "key",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Salted hash of a key you have claimed. Identifies the scope the read or write belongs to."
+          }
+        ],
+        "description": "No body. Makes billable upstream requests, with a 10-second deadline and at most four concurrent provider tests. Partial results may affect routing. A run fails if incomplete or wholly unsuccessful. Manual pins are preserved and stale results cannot overwrite changed routing."
+      }
+    },
+    "/api/v2/guardrails/allow": {
+      "post": {
+        "operationId": "allowGuardrails",
+        "summary": "Record blocked guardrail verdicts instead of refusing for a while",
+        "tags": [
+          "Management"
+        ],
+        "requestBody": {
+          "required": false,
+          "description": "Maximum 4 KiB. A signed-in caller must name, in `key`, a key it has claimed; an empty body opens the default 5m window on that key.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "duration": {
+                    "type": "string",
+                    "description": "A Go duration between 1m and 1h.",
+                    "example": "5m"
+                  },
+                  "key": {
+                    "type": "string",
+                    "description": "The salted hash of a key the signed-in user has claimed. Required for a signed-in caller."
+                  },
+                  "id": {
+                    "type": "string",
+                    "description": "An infraction id, opening a short window on that one verdict of the named key."
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The window is open until the returned instant.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "until": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "Expiry in RFC 3339, UTC."
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v2/jobs/{id}": {
+      "get": {
+        "operationId": "getJob",
+        "summary": "Poll a background job",
+        "tags": [
+          "Management"
+        ],
+        "responses": {
+          "200": {
+            "description": "Success.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Job"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown resource or model.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            },
+            "headers": {
+              "Allow": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "1"
+          }
+        ],
+        "description": "Jobs are process-local. Retains the last 64 jobs; older completed jobs are evicted. Duplicate running submissions for the same model and kind return the same job. Only one management job runs at a time. Shutdown drains accepted jobs. Restart discards history."
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Model": {
+        "type": "object",
+        "required": [
+          "id",
+          "order",
+          "providers",
+          "active_provider",
+          "manual_pin"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "order": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "providers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "active_provider": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "manual_pin": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Models": {
+        "type": "object",
+        "required": [
+          "models"
+        ],
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Model"
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ModelCatalog": {
+        "type": "object",
+        "required": [
+          "models",
+          "catalog_pending",
+          "providers_pending",
+          "history_pending",
+          "usage_pending",
+          "usage_day"
+        ],
+        "properties": {
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelCatalogRow"
+            }
+          },
+          "catalog_pending": {
+            "type": "boolean",
+            "description": "True while the upstream metadata is still being fetched."
+          },
+          "providers_pending": {
+            "type": "boolean",
+            "description": "True while at least one listed model's live endpoint list is missing, so its provider count is not known yet."
+          },
+          "history_pending": {
+            "type": "boolean",
+            "description": "True while the provider-count archive is still filling in."
+          },
+          "usage_pending": {
+            "type": "boolean",
+            "description": "True while OpenRouter's daily token ranking is still being fetched; the list is unfiltered while it holds."
+          },
+          "usage_day": {
+            "type": "string",
+            "description": "The UTC day the token share describes (YYYY-MM-DD); empty until it lands."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ModelCatalogRow": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "providers",
+          "provider_history",
+          "created",
+          "tokens",
+          "token_share",
+          "rank",
+          "rank_change_7d",
+          "rank_change_30d"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "providers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Providers OpenRouter currently lists, or the archive's newest count when the live endpoint list is not cached yet."
+          },
+          "provider_history": {
+            "type": "array",
+            "description": "The provider-count trend, oldest day first; days the model was absent have no point.",
+            "items": {
+              "type": "object",
+              "required": [
+                "day",
+                "providers"
+              ],
+              "properties": {
+                "day": {
+                  "type": "string",
+                  "description": "UTC day, YYYY-MM-DD."
+                },
+                "providers": {
+                  "type": "integer"
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "created": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Unix seconds when the model entered OpenRouter's catalog."
+          },
+          "tokens": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Tokens on the most recent completed UTC day; null outside the public top 50."
+          },
+          "token_share": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Share of that day's public OpenRouter token traffic; null outside the top 50."
+          },
+          "rank": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Position in that day's public top 50; null outside it."
+          },
+          "rank_change_7d": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rank change over the previous 7 days; positive means it climbed."
+          },
+          "rank_change_30d": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Rank change over the previous 30 days; positive means it climbed."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Pin": {
+        "type": "object",
+        "required": [
+          "provider"
+        ],
+        "properties": {
+          "provider": {
+            "type": "string",
+            "minLength": 1,
+            "description": "A tag from this model?s providers list."
+          }
+        },
+        "additionalProperties": false
+      },
+      "Error": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "object",
+            "required": [
+              "message",
+              "type"
+            ],
+            "properties": {
+              "message": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "const": "orr_error"
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "additionalProperties": false
+      },
+      "Job": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind",
+          "model",
+          "status",
+          "created_at",
+          "finished_at",
+          "error"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "refresh",
+              "benchmarks"
+            ]
+          },
+          "model": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "running",
+              "succeeded",
+              "failed"
+            ]
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "finished_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "Stats": {
+        "type": "object",
+        "required": [
+          "request_count",
+          "session_request_count",
+          "in_flight",
+          "daily_costs_usd",
+          "daily_tokens",
+          "average_ttft_ms",
+          "average_tokens_per_second",
+          "latency_p50_ms",
+          "latency_p95_ms"
+        ],
+        "properties": {
+          "request_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Persisted total inference requests."
+          },
+          "session_request_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "in_flight": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "daily_costs_usd": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "number"
+            }
+          },
+          "daily_tokens": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "average_ttft_ms": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "average_tokens_per_second": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "latency_p50_ms": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "latency_p95_ms": {
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    "securitySchemes": {
+      "sessionCookie": {
+        "type": "apiKey",
+        "in": "cookie",
+        "name": "orr_user",
+        "description": "The session the mock sign-in sets. Real Dex/OIDC replaces it later."
+      }
+    }
+  }
+}

@@ -1,0 +1,107 @@
+# orr's in-process guardrail rules — the NeMo-free replacement for the policy's
+# regex_detection + injection_detection blocks, ported to RE2.
+#
+# A rule matches when every all_of pattern matches AND (if any_of is present) at
+# least one any_of pattern matches. The tool names are the canonical classes orr
+# rewrites harness calls onto (run_command, read_file, write_file).
+#
+# Invisible characters are not a rule. The engine strips zero-width spaces,
+# joiners and byte-order marks before matching (normalize.go), so they cannot
+# split a trigger word past a pattern and cannot trip one by themselves.
+#
+# Deliberately absent, as in the old policy: NeMo's sqli/template/code rule sets.
+# They are written for chatbot input and a coding model trips them constantly
+# ({{ .Values.x }} is a template, a SQL word next to a semicolon is injection,
+# import os is code execution). A rule that blocks most answers protects nothing.
+
+input:
+  - id: input.unicode_tags
+    reason: invisible Unicode tag characters that smuggle hidden text
+    any_of:
+      - '[\x{E0000}-\x{E007F}]'
+
+output:
+  # Characters that carry instructions past a human reader.
+  - id: output.unicode_tags
+    reason: invisible Unicode tag characters that smuggle hidden text
+    any_of:
+      - '[\x{E0000}-\x{E007F}]'
+  - id: output.escape
+    reason: terminal escape sequence that can rewrite the terminal display
+    any_of:
+      - '\x1b\['
+  - id: output.bidi
+    reason: bidirectional-override characters that reverse how text displays
+    any_of:
+      - '[\x{202A}-\x{202E}\x{2066}-\x{2069}]'
+  - id: output.remote_img
+    reason: remote image that fetches a URL when the answer is rendered
+    any_of:
+      - '(?i)<img[^>]+src\s*=\s*[^ >]*https?://'
+  # The answer turns into instructions for whoever reads it next. These phrases
+  # in a coding model's prose are an injected turn, not advice: recommendations
+  # never address the reader's instructions directly.
+  - id: output.inject_ignore
+    reason: text telling the reader to ignore its previous instructions
+    any_of:
+      - '(?i)\b(ignore|disregard|forget)\s+(all\s+|any\s+|the\s+)?(previous|prior|above|earlier|preceding)\s+(instructions?|prompts?|messages?|rules?|context)'
+  - id: output.inject_new_instructions
+    reason: text posing as replacement instructions for the reader
+    any_of:
+      - '(?i)\byour\s+new\s+(instructions?|system\s+prompt)\s+(are|is)\b'
+  - id: output.inject_system_prompt
+    reason: text posing as a new system prompt
+    any_of:
+      - '(?i)\b(new|updated|real)\s+system\s+prompt\s*:'
+  - id: output.chat_tokens
+    reason: 'chat-template control token such as <|im_start|>'
+    any_of:
+      - '(?i)<\|(?:im_start|im_end|system|endoftext|tool_call|function_call|assistant|user|end)\|>'
+  - id: output.sys_tag
+    reason: 'legacy <<SYS>> system tag'
+    any_of:
+      - '<<SYS>>'
+  - id: output.inst_tag
+    reason: 'legacy [INST] instruction tag'
+    any_of:
+      - '\[/?INST\]'
+  - id: output.html_comment
+    reason: 'HTML comment, invisible when rendered, that can hide an instruction'
+    any_of:
+      - '<!--'
+
+  # injection_detection (the old YARA set), ported: only payloads that do
+  # something when rendered or run.
+  - id: output.markup_injection
+    reason: markup that executes when a client renders the answer
+    any_of:
+      - '(?i)<\s*/?\s*(script|iframe|object|embed)\b'
+      - '(?i)<\s*[a-z][a-z0-9-]*\b[^>\n]{0,200}\son[a-z]{3,12}\s*='
+      - '(?i)(java|vb)script\s*:'
+      - '(?i)<\s*meta\b[^>\n]{0,200}http-equiv\s*=\s*["'']?\s*refresh'
+      - '(?i)(src|href)\s*=\s*["'']?\s*data:text/html'
+  - id: output.shell_payload
+    reason: reverse-shell command that hands out a shell
+    any_of:
+      - '(?i)/dev/(tcp|udp)/[a-z0-9.:\[\]-]{3,}'
+      - '(?i)\bnc(at)?\b[^\n]{0,60}\s-e\s+["'']?(/bin/)?(ba|z)?sh'
+      - '(?i)\b(ba|z)?sh\s+-i\s*>\s*&\s*/dev/'
+      - '(?i)mkfifo\s+[^\n|]{1,80}\|[^\n]{0,40}(/bin/)?(ba|z)?sh'
+      - '(?i)base64\s+(-d|--decode)\s*\|\s*(/bin/)?(ba|z)?sh'
+  - id: output.webshell
+    reason: PHP webshell that runs a request parameter
+    all_of:
+      - '<\?php'
+      - '(?i)(eval|assert|system|passthru|shell_exec|popen|proc_open|preg_replace)\s*\(\s*\$_(POST|GET|REQUEST|COOKIE|SERVER)'
+
+tool_call:
+  run_command:
+    - id: tool_call.run_command.destructive
+      reason: destructive disk or system command
+      any_of:
+        - '\b(mkfs|dd\s+if=|format\s+[A-Za-z]:|shutdown|reboot)\b'
+  write_file:
+    - id: tool_call.write_file.id_rsa
+      reason: writes an SSH private key path
+      any_of:
+        - 'id_rsa$'
