@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -28,7 +29,13 @@ type modelRegistry struct {
 	upstream string
 	apiKey   string
 	ttl      time.Duration
-	baseURL  string
+	// baseURL is the api the document advertises: where kimi-code is told to
+	// send the requests it routes through this deployment.
+	baseURL string
+	// providerID keys the document, and so names the provider kimi-code
+	// refreshes from it. Two deployments of orr set it apart when one client
+	// syncs both, instead of each doc overwriting the other's provider.
+	providerID string
 
 	mu       sync.Mutex
 	document registryDocument
@@ -75,15 +82,33 @@ type registryModalities struct {
 	Output []string `json:"output"`
 }
 
-func newModelRegistry(client *http.Client, upstream, apiKey, listen string, ttl time.Duration) *modelRegistry {
+func newModelRegistry(client *http.Client, upstream, apiKey, listen, publicURL, providerID string, ttl time.Duration) *modelRegistry {
 	return &modelRegistry{
-		client:   client,
-		upstream: strings.TrimRight(upstream, "/"),
-		apiKey:   apiKey,
-		ttl:      ttl,
-		baseURL:  registryBaseURL(listen),
-		now:      time.Now,
+		client:     client,
+		upstream:   strings.TrimRight(upstream, "/"),
+		apiKey:     apiKey,
+		ttl:        ttl,
+		baseURL:    registryClientBaseURL(publicURL, listen),
+		providerID: providerID,
+		now:        time.Now,
 	}
+}
+
+// registryClientBaseURL is the api the document advertises to its clients. A
+// configured ORR_PUBLIC_URL wins over the listen address, because only the
+// operator knows the address a client reaches: a container binds a wildcard
+// address, and the loopback URL derived from it would send a remote client to
+// itself. A value with no path is the service root, so /v1 is appended; an
+// explicit path is used as given.
+func registryClientBaseURL(publicURL, listen string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(publicURL), "/")
+	if trimmed == "" {
+		return registryBaseURL(listen)
+	}
+	if u, err := url.Parse(trimmed); err == nil && (u.Path == "" || u.Path == "/") {
+		return trimmed + "/v1"
+	}
+	return trimmed
 }
 
 // registryBaseURL derives the proxy's own /v1 base URL from the listen address
@@ -157,7 +182,7 @@ func (r *modelRegistry) documentFor(ctx context.Context) (registryDocument, erro
 }
 
 // fetch pulls the OpenRouter catalog and transforms it into the registry
-// document keyed by the "openrouter" provider id.
+// document keyed by the configured provider id.
 func (r *modelRegistry) fetch(ctx context.Context) (registryDocument, error) {
 	var catalog struct {
 		Data []registryCatalogEntry `json:"data"`
@@ -179,13 +204,13 @@ func (r *modelRegistry) fetch(ctx context.Context) (registryDocument, error) {
 		return nil, errors.New("OpenRouter catalog contains no usable models")
 	}
 	provider := registryProvider{
-		ID:     "openrouter",
+		ID:     r.providerID,
 		Name:   "OpenRouter (orr)",
 		API:    r.baseURL,
 		Type:   "openai",
 		Models: models,
 	}
-	return registryDocument{"openrouter": provider}, nil
+	return registryDocument{r.providerID: provider}, nil
 }
 
 // registryCatalogEntry is the subset of an OpenRouter /api/v1/models catalog

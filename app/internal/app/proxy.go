@@ -120,7 +120,7 @@ func newProxy(cfg config) (*proxy, error) {
 		stats:              defaultStats,
 		scopes:             newStatsSet(defaultStats),
 		routing:            routing,
-		registry:           newModelRegistry(&http.Client{Timeout: 20 * time.Second}, cfg.Upstream, cfg.openRouterKey(), cfg.Listen, registryTTL),
+		registry:           newModelRegistry(&http.Client{Timeout: 20 * time.Second}, cfg.Upstream, cfg.openRouterKey(), cfg.Listen, cfg.PublicURL, cfg.RegistryProviderID, registryTTL),
 		refreshGate:        newRefreshGate(),
 		guardrailsClient:   &http.Client{Timeout: 2 * time.Second},
 		dailyReady:         make(map[string]chan struct{}),

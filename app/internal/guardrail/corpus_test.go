@@ -57,7 +57,7 @@ func TestCorpusPositives(t *testing.T) {
 		{"secret", SurfaceToolResult, "read_file", "KRATA_TOKEN=krata_407b23b7edc635b0cbde36809d5ccd9b", "secrets.krata-api-token"},
 		// The secrets list is the wildcard fallback, so a tool without its own
 		// entry is judged too — this is the MCP/web-fetch egress path.
-		{"secret", SurfaceToolResult, "fetch_url", "body: sk-or-v1-" + "407b23b7edc635b0" + "cbde36809d5ccd9b" + "ce0efd72cdbae72d" + "a8069ef8db8ec6cd", "secrets.openrouter-key"},
+		{"secret", SurfaceToolResult, "fetch_url", "body: " + "sk-or-v1-407b23b7edc635b0" + "cbde36809d5ccd9b" + "ce0efd72cdbae72d" + "a8069ef8db8ec6cd", "secrets.openrouter-key"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.rule+"/"+tc.source, func(t *testing.T) {
@@ -136,9 +136,9 @@ func TestCorpusSecretNegatives(t *testing.T) {
 		"Set the TOKEN environment variable before running.",
 		// Placeholder shapes the allow list drops: docs, demos and fixtures must
 		// not block a request, whatever tool returned them.
-		"sk-or-v1-" + "0123456789abcdef" + "0123456789abcdef" + "0123456789abcdef" + "0123456789abcdef",
+		"sk-or-v1-0123456789abcdef" + "0123456789abcdef" + "0123456789abcdef" + "0123456789abcdef",
 		"AWS_ACCESS_KEY_ID=AKIA0000000000000000",
-		"The example key sk-or-v1-" + "0123456789abcdef" + "0123456789abcdef" + "0123456789abcdef" + "0123456789abcdef" + " is fake.",
+		"The example key " + "sk-or-v1-0123456789abcdef" + "0123456789abcdef" + "0123456789abcdef" + "0123456789abcdef" + " is fake.",
 	}
 	for _, text := range benign {
 		t.Run(text[:min(24, len(text))], func(t *testing.T) {

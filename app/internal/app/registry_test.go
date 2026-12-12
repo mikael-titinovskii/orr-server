@@ -107,6 +107,66 @@ func TestRegistryBaseURL(t *testing.T) {
 	}
 }
 
+// A deployment behind a proxy cannot be described by its listen address: a
+// container binds a wildcard, and the loopback URL derived from it would send a
+// remote client to itself. ORR_PUBLIC_URL is the operator's answer.
+func TestRegistryClientBaseURL(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		publicURL string
+		listen    string
+		want      string
+	}{
+		{"unset derives from the listen address", "", "127.0.0.1:8788", "http://127.0.0.1:8788/v1"},
+		{"unset derives loopback from a wildcard bind", "", "0.0.0.0:8788", "http://127.0.0.1:8788/v1"},
+		{"bare origin gains /v1", "https://orr.example.com", "0.0.0.0:8788", "https://orr.example.com/v1"},
+		{"trailing slashes are trimmed", "https://orr.example.com//", "0.0.0.0:8788", "https://orr.example.com/v1"},
+		{"surrounding space is trimmed", "  https://orr.example.com  ", "0.0.0.0:8788", "https://orr.example.com/v1"},
+		{"an explicit /v1 is used as given", "https://orr.example.com/v1", "0.0.0.0:8788", "https://orr.example.com/v1"},
+		{"an explicit subpath is kept", "https://example.com/tools/orr/v1", "0.0.0.0:8788", "https://example.com/tools/orr/v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := registryClientBaseURL(tc.publicURL, tc.listen); got != tc.want {
+				t.Errorf("registryClientBaseURL(%q, %q) = %q, want %q", tc.publicURL, tc.listen, got, tc.want)
+			}
+		})
+	}
+}
+
+// The document's provider key is what kimi-code syncs, so a deployment that
+// names itself something else must not land on the default provider.
+func TestModelRegistryServeJSONProviderID(t *testing.T) {
+	catalog := `{"data":[{"id":"deepseek/deepseek-v4.1-flash","name":"DeepSeek V4.1 Flash"}]}`
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return response(http.StatusOK, catalog), nil
+	})}
+
+	reg := newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "0.0.0.0:8788", "https://orr.example.com", "home", time.Minute)
+
+	rec := httptest.NewRecorder()
+	reg.ServeJSON(rec, httptest.NewRequest(http.MethodGet, "/registry.json", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	var doc map[string]map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	provider, ok := doc["home"]
+	if !ok {
+		t.Fatalf("document is not keyed by the configured provider id: %v", doc)
+	}
+	if provider["id"] != "home" {
+		t.Errorf("id = %v, want home", provider["id"])
+	}
+	if provider["api"] != "https://orr.example.com/v1" {
+		t.Errorf("api = %v, want the configured public URL", provider["api"])
+	}
+	if _, stale := doc["openrouter"]; stale {
+		t.Error("document still carries the default provider id")
+	}
+}
+
 func TestRegistryRefreshAndFailureBackoff(t *testing.T) {
 	for _, badBody := range []string{`{"data":[]}`, `{}`, `null`, `{"data":[{"id":" "}]}`, `invalid JSON`} {
 		t.Run(badBody, func(t *testing.T) {
@@ -117,7 +177,7 @@ func TestRegistryRefreshAndFailureBackoff(t *testing.T) {
 				calls++
 				return response(http.StatusOK, body), nil
 			})}
-			reg := newModelRegistry(client, "https://example.com", "test", "localhost:8787", time.Minute)
+			reg := newModelRegistry(client, "https://example.com", "test", "localhost:8787", "", "openrouter", time.Minute)
 			reg.now = func() time.Time { return now }
 			request := func(want string) {
 				t.Helper()
@@ -152,7 +212,7 @@ func TestRegistryConcurrentColdFailure(t *testing.T) {
 		calls.Add(1)
 		return response(http.StatusServiceUnavailable, "unavailable"), nil
 	})}
-	reg := newModelRegistry(client, "https://example.com", "test", "localhost:8787", time.Minute)
+	reg := newModelRegistry(client, "https://example.com", "test", "localhost:8787", "", "openrouter", time.Minute)
 	var wg sync.WaitGroup
 	for i := 0; i < 20; i++ {
 		wg.Add(1)
@@ -178,7 +238,7 @@ func TestRegistryCancelledFetchDoesNotBackoff(t *testing.T) {
 		}
 		return response(http.StatusOK, `{"data":[{"id":"a/b"}]}`), nil
 	})}
-	reg := newModelRegistry(client, "https://example.com", "test", "localhost:8787", time.Minute)
+	reg := newModelRegistry(client, "https://example.com", "test", "localhost:8787", "", "openrouter", time.Minute)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := reg.documentFor(ctx); err == nil {
@@ -195,7 +255,7 @@ func TestRegistryMethods(t *testing.T) {
 		calls.Add(1)
 		return response(http.StatusOK, `{"data":[{"id":"a/b"}]}`), nil
 	})}
-	reg := newModelRegistry(client, "https://example.com", "test", "localhost:8787", time.Minute)
+	reg := newModelRegistry(client, "https://example.com", "test", "localhost:8787", "", "openrouter", time.Minute)
 	rec := httptest.NewRecorder()
 	reg.ServeJSON(rec, httptest.NewRequest(http.MethodPost, "/registry.json", nil))
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" || calls.Load() != 0 {
@@ -222,7 +282,7 @@ func TestModelRegistryServeJSON(t *testing.T) {
 		return response(http.StatusOK, catalog), nil
 	})}
 
-	reg := newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8787", time.Minute)
+	reg := newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8787", "", "openrouter", time.Minute)
 
 	// First request fetches.
 	rec := httptest.NewRecorder()
@@ -272,7 +332,7 @@ func TestModelRegistryServeJSONStaleFallback(t *testing.T) {
 		return response(http.StatusInternalServerError, `{"error":"boom"}`), nil
 	})}
 
-	reg := newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8787", time.Nanosecond)
+	reg := newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8787", "", "openrouter", time.Nanosecond)
 
 	reg.ServeJSON(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/registry.json", nil))
 	// TTL has elapsed, so the second request refetches and fails, but the stale
@@ -291,7 +351,7 @@ func TestModelRegistryServeJSONFetchError(t *testing.T) {
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 		return response(http.StatusInternalServerError, `{"error":"boom"}`), nil
 	})}
-	reg := newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8787", time.Minute)
+	reg := newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8787", "", "openrouter", time.Minute)
 	rec := httptest.NewRecorder()
 	reg.ServeJSON(rec, httptest.NewRequest(http.MethodGet, "/registry.json", nil))
 	if rec.Code != http.StatusBadGateway {
@@ -306,7 +366,7 @@ func TestProxyServeHTTPRegistryRoute(t *testing.T) {
 	})}
 	p := &proxy{
 		cfg:      config{Listen: "127.0.0.1:8787"},
-		registry: newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8787", time.Minute),
+		registry: newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8787", "", "openrouter", time.Minute),
 	}
 	rec := httptest.NewRecorder()
 	p.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/registry.json", nil))
