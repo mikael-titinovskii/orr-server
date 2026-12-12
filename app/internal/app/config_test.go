@@ -13,6 +13,7 @@ import (
 var runtimeEnvNames = []string{
 	"OPENROUTER_API_KEY", "ORR_LISTEN", "ORR_UPSTREAM", "ORR_LOG_REQUESTS",
 	"ORR_PIN_TTL", "ORR_DATABASE_URL", "ORR_WEB_DIR",
+	"ORR_PUBLIC_URL", "ORR_REGISTRY_PROVIDER_ID",
 	"ORR_UPDATE_MAX_PROVIDERS", "ORR_UPDATE_CACHE_ONLY",
 	"ORR_429_FAILOVER_THRESHOLD",
 	"ORR_DEGRADATION", "ORR_DEGRADATION_THRESHOLD", "ORR_DEGRADATION_WINDOW",
@@ -49,6 +50,8 @@ ORR_LOG_REQUESTS=false
 ORR_PIN_TTL=2h
 ORR_DATABASE_URL=postgres://u:p@db:5432/routes
 ORR_WEB_DIR=/srv/orr/web
+ORR_PUBLIC_URL=https://orr.example.com
+ORR_REGISTRY_PROVIDER_ID=home
 ORR_429_FAILOVER_THRESHOLD=4
 OPENROUTER_API_KEY=test-key
 `
@@ -77,6 +80,9 @@ OPENROUTER_API_KEY=test-key
 	}
 	if cfg.WebDir != "/srv/orr/web" {
 		t.Fatalf("web dir = %q, want /srv/orr/web", cfg.WebDir)
+	}
+	if cfg.PublicURL != "https://orr.example.com" || cfg.RegistryProviderID != "home" {
+		t.Fatalf("registry identity not loaded: %#v", cfg)
 	}
 }
 
@@ -144,6 +150,35 @@ func TestDotEnvDefaultsAndOptionalFile(t *testing.T) {
 	}
 	if cfg.Listen != "127.0.0.1:8788" || cfg.Upstream != openRouterAPI || !cfg.LogRequests || cfg.PinTTL != time.Hour {
 		t.Fatalf("defaults not applied: %#v", cfg)
+	}
+	if cfg.PublicURL != "" || cfg.RegistryProviderID != defaultRegistryProviderID {
+		t.Fatalf("registry identity defaults not applied: %#v", cfg)
+	}
+}
+
+// The two settings that let a client sync several deployments of orr: the
+// address it is reached at, and the provider it names. A value that cannot be a
+// provider key is refused at startup rather than imported as a broken alias.
+func TestPublicURLAndRegistryProviderID(t *testing.T) {
+	invalid := []string{
+		"ORR_PUBLIC_URL=orr.example.com\n",
+		"ORR_PUBLIC_URL=ftp://orr.example.com\n",
+		"ORR_PUBLIC_URL=/\n",
+		"ORR_REGISTRY_PROVIDER_ID=/home\n",
+		"ORR_REGISTRY_PROVIDER_ID=home personal\n",
+	}
+	for _, content := range invalid {
+		t.Run(content, func(t *testing.T) {
+			clearRuntimeEnv(t)
+			dir := t.TempDir()
+			envPath := filepath.Join(dir, ".env")
+			if err := os.WriteFile(envPath, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := loadConfig(envPath); err == nil {
+				t.Fatalf("invalid registry setting accepted: %q", content)
+			}
+		})
 	}
 }
 

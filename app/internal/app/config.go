@@ -38,8 +38,18 @@ type config struct {
 	DatabaseURL                string
 	// WebDir serves the dashboard bundle from disk. Empty leaves the API
 	// alone, which is the local dev shape, where Vite serves the UI.
-	WebDir        string
-	preferEnvFile bool
+	WebDir string
+	// PublicURL is the absolute address clients reach this deployment at. The
+	// registry document advertises it as the api, because a deployment that
+	// binds a wildcard address cannot derive the address a remote client sees.
+	// Empty derives it from Listen.
+	PublicURL string
+	// RegistryProviderID keys the registry document, and so names the provider
+	// kimi-code refreshes from it. Deployments set it apart so one client can
+	// sync several of them without each document overwriting the other's
+	// provider.
+	RegistryProviderID string
+	preferEnvFile      bool
 }
 
 // authConfig is how people sign in. Type picks the door the login page presents
@@ -77,6 +87,11 @@ const defaultRateLimitFailoverThreshold = 1
 // more endpoints than the cap silently loses providers — while still bounding
 // the routing table and a "test all" run.
 const defaultUpdateMaxProviders = 100
+
+// defaultRegistryProviderID is the registry document's provider key when
+// ORR_REGISTRY_PROVIDER_ID is unset. It is the id kimi-code's local dev shape
+// syncs, so the default keeps a single-deployment setup working unchanged.
+const defaultRegistryProviderID = "openrouter"
 
 // loopMode is what orr does when the tail of a streamed response starts
 // repeating itself.
@@ -162,6 +177,7 @@ func loadConfigWithOptions(envPath string, preferEnvFile bool) (config, error) {
 		PinTTL:                     time.Hour,
 		UpdateMaxProviders:         defaultUpdateMaxProviders,
 		UpdateCacheOnly:            false,
+		RegistryProviderID:         defaultRegistryProviderID,
 		RateLimitFailoverThreshold: defaultRateLimitFailoverThreshold,
 		DegradationThreshold:       defaultDegradationThreshold,
 		DegradationWindow:          defaultDegradationWindow,
@@ -292,6 +308,10 @@ func loadConfigWithOptions(envPath string, preferEnvFile bool) (config, error) {
 	}
 	cfg.OpenRouterAPIKey = value("OPENROUTER_API_KEY")
 	cfg.WebDir = strings.TrimSpace(value("ORR_WEB_DIR"))
+	cfg.PublicURL = strings.TrimSpace(value("ORR_PUBLIC_URL"))
+	if providerID := strings.TrimSpace(value("ORR_REGISTRY_PROVIDER_ID")); providerID != "" {
+		cfg.RegistryProviderID = providerID
+	}
 
 	cfg.Models = make(map[string]providerConfig)
 	cfg.DatabaseURL = configuredDatabaseURL(fileEnv, preferEnvFile)
@@ -506,6 +526,18 @@ func (c config) validate() error {
 	u, err := url.Parse(c.Upstream)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("upstream must be a valid http(s) URL")
+	}
+	if c.PublicURL != "" {
+		u, err := url.Parse(c.PublicURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return fmt.Errorf("ORR_PUBLIC_URL must be a valid http(s) URL")
+		}
+	}
+	// The id keys the document kimi-code imports and prefixes every model alias
+	// it creates, so a space or a slash would make an alias that cannot be read
+	// back.
+	if strings.ContainsAny(c.RegistryProviderID, " \t/") {
+		return fmt.Errorf("ORR_REGISTRY_PROVIDER_ID cannot contain spaces or slashes")
 	}
 	if c.PinTTL < 0 {
 		return fmt.Errorf("ORR_PIN_TTL cannot be negative")
