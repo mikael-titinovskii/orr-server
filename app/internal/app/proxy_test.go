@@ -186,6 +186,71 @@ func TestModelsPassesThroughUnchanged(t *testing.T) {
 	}
 }
 
+// TestModelsFiltersToShortlist pins that a non-empty shortlist narrows GET
+// /v1/models to those models, keeping the upstream order and the other fields
+// of each entry.
+func TestModelsFiltersToShortlist(t *testing.T) {
+	p, _ := newProxy(testConfig("https://upstream.test/api/v1"))
+	p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(http.StatusOK, `{"data":[{"id":"model-b","name":"B"},{"id":"model-c"},{"id":"model-a","name":"A"}]}`), nil
+	})
+	p.stats.setClientModel("model-a", true)
+	p.stats.setClientModel("model-b", true)
+
+	req, _ := http.NewRequest(http.MethodGet, "http://proxy.test/v1/models", nil)
+	res := newMemoryResponseWriter()
+	p.ServeHTTP(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200: %s", res.Code, res.Body.String())
+	}
+	var got struct {
+		Data []struct {
+			ID   string `json:"id"`
+			Name string `json:"name"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal([]byte(res.Body.String()), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(got.Data) != 2 || got.Data[0].ID != "model-b" || got.Data[1].ID != "model-a" {
+		t.Fatalf("filtered list = %+v, want model-b then model-a", got.Data)
+	}
+	if got.Data[0].Name != "B" || got.Data[1].Name != "A" {
+		t.Fatalf("entries lost their fields: %+v", got.Data)
+	}
+	records := p.stats.snapshot().Records
+	if len(records) == 0 || records[len(records)-1].Status != http.StatusOK {
+		t.Fatalf("filtered /v1/models logged status = %+v, want 200", records)
+	}
+}
+
+// TestModelsOversizedBodyPassesThroughUnchanged pins that a /v1/models body too
+// large to filter is forwarded whole, not truncated into invalid JSON.
+func TestModelsOversizedBodyPassesThroughUnchanged(t *testing.T) {
+	body := strings.Repeat("x", clientModelListLimit+10)
+	p, _ := newProxy(testConfig("https://upstream.test/api/v1"))
+	p.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return response(http.StatusOK, body), nil
+	})
+	p.stats.setClientModel("model-a", true)
+
+	req, _ := http.NewRequest(http.MethodGet, "http://proxy.test/v1/models", nil)
+	res := newMemoryResponseWriter()
+	p.ServeHTTP(res, req)
+
+	if res.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", res.Code)
+	}
+	if res.Body.Len() != len(body) {
+		t.Fatalf("body length = %d, want %d", res.Body.Len(), len(body))
+	}
+	records := p.stats.snapshot().Records
+	if len(records) == 0 || records[len(records)-1].Status != http.StatusOK {
+		t.Fatalf("oversized /v1/models logged status = %+v, want 200", records)
+	}
+}
+
 type memoryResponseWriter struct {
 	header http.Header
 	Body   strings.Builder

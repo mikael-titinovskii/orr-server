@@ -12,7 +12,7 @@ func restoreAutomaticPinFor(routing *routingState, stats *stats, keyID, model st
 	defer routing.pinActionsMu.Unlock()
 	// Another client may have installed a new override after the caller cleared
 	// its own. Never replace that newer manual choice with the saved automatic pin.
-	if _, ok := routing.modelConfig(model); !ok || routing.manualPinFor(keyID, model) {
+	if _, ok := routing.configFor(keyID, model); !ok || routing.manualPinFor(keyID, model) {
 		return
 	}
 	if pin, ok := stats.providerPinsSnapshot()[model]; ok && !pin.Manual {
@@ -26,7 +26,7 @@ func restoreAutomaticPinFor(routing *routingState, stats *stats, keyID, model st
 		routing.unpinFor(keyID, model)
 	}
 
-	cfg, ok := routing.modelConfig(model)
+	cfg, ok := routing.configFor(keyID, model)
 	if !ok {
 		return
 	}
@@ -34,7 +34,7 @@ func restoreAutomaticPinFor(routing *routingState, stats *stats, keyID, model st
 	if len(providers) == 0 {
 		providers = cfg.Only
 	}
-	pool := stats.benchmarkPool(model)
+	pool := stats.benchmarkPool(routing.dataModel(keyID, model))
 	now := routing.now()
 	cutoff := now.Add(-routing.pinTTL)
 	blocked := routing.blockedProvidersFor(keyID, model)

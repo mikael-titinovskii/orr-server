@@ -230,6 +230,19 @@ func (r *routingState) resolveProvider(model, provider string) (string, bool) {
 	return r.resolveProviderLocked("", model, provider)
 }
 
+// resolveProviderFor resolves a response's provider against one key's own
+// routing state. A response that carries only the display name ("Together")
+// names several endpoint tags, and the key's pin decides which one answered;
+// the default scope's order must not label another key's traffic.
+func (r *routingState) resolveProviderFor(keyID, model, provider string) (string, bool) {
+	if provider == "" {
+		return "", false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.resolveProviderLocked(keyID, model, provider)
+}
+
 func (r *routingState) pin(model, provider string) {
 	r.pinFor("", model, provider)
 }
@@ -328,6 +341,75 @@ func (r *routingState) unpinFor(keyID, model string) {
 	delete(r.pinsForLocked(keyID), model)
 	delete(r.pendingForLocked(keyID), model)
 	r.mu.Unlock()
+}
+
+// renameModelForKey moves one key's routing controls from a renamed alias to
+// its new name: pins, manual override, refusals and transient exclusions.
+func (r *routingState) renameModelForKey(keyID, from, to string) {
+	if from == "" || to == "" || from == to {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if keyID == "" {
+		if pin, ok := r.pins[from]; ok {
+			delete(r.pins, from)
+			r.pins[to] = pin
+		}
+		if pin, ok := r.pendingPins[from]; ok {
+			delete(r.pendingPins, from)
+			r.pendingPins[to] = pin
+		}
+		return
+	}
+	prefs := r.keyPrefsLocked(keyID)
+	if pin, ok := prefs.pins[from]; ok {
+		delete(prefs.pins, from)
+		prefs.pins[to] = pin
+	}
+	if pin, ok := prefs.pendingPins[from]; ok {
+		delete(prefs.pendingPins, from)
+		prefs.pendingPins[to] = pin
+	}
+	if provider, ok := prefs.manualPins[from]; ok {
+		delete(prefs.manualPins, from)
+		prefs.manualPins[to] = provider
+	}
+	if blocked, ok := prefs.blocked[from]; ok {
+		delete(prefs.blocked, from)
+		prefs.blocked[to] = blocked
+	}
+	if unavailable, ok := prefs.temporarilyUnavailable[from]; ok {
+		delete(prefs.temporarilyUnavailable, from)
+		prefs.temporarilyUnavailable[to] = unavailable
+	}
+}
+
+// forgetModelForKey clears one key's routing state for a model that no longer
+// exists — its pins, manual override, refusals and transient exclusions. A
+// deleted virtual alias recreated later starts clean even if its base changed.
+func (r *routingState) forgetModelForKey(keyID, model string) {
+	if model == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if keyID == "" {
+		delete(r.pins, model)
+		delete(r.pendingPins, model)
+		if cfg, ok := r.models[model]; ok {
+			cfg.ManualPin = ""
+			cfg.Blocked = nil
+			r.models[model] = cfg
+		}
+		return
+	}
+	prefs := r.keyPrefsLocked(keyID)
+	delete(prefs.pins, model)
+	delete(prefs.pendingPins, model)
+	delete(prefs.manualPins, model)
+	delete(prefs.blocked, model)
+	delete(prefs.temporarilyUnavailable, model)
 }
 
 func (r *routingState) restorePins(pins map[string]persistedPin) {
@@ -438,7 +520,8 @@ func (r *routingState) resolveProviderLocked(keyID, model, provider string) (str
 	if provider == "" {
 		return "", false
 	}
-	endpoints := r.endpointCache[model]
+	dataModel := r.dataModel(keyID, model)
+	endpoints := r.endpointCache[dataModel]
 	for _, ep := range endpoints {
 		if ep.Tag == provider {
 			return provider, true
@@ -467,7 +550,7 @@ func (r *routingState) resolveProviderLocked(keyID, model, provider string) (str
 			return tag, true
 		}
 	}
-	if cfg, ok := r.models[model]; ok {
+	if cfg, ok := r.models[dataModel]; ok {
 		if tag, ok := resolveByName(cfg.Order); ok {
 			return tag, true
 		}
@@ -475,7 +558,7 @@ func (r *routingState) resolveProviderLocked(keyID, model, provider string) (str
 			return tag, true
 		}
 	}
-	if names, ok := r.nameMap[model]; ok {
+	if names, ok := r.nameMap[dataModel]; ok {
 		if tag, ok := names[provider]; ok {
 			return tag, true
 		}

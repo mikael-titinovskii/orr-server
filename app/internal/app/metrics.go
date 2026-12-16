@@ -50,7 +50,7 @@ func providerMeasuredMetrics(records []requestRecord, model, provider string, no
 		// Benchmark pings are orr's own tiny probes, not client traffic. Their
 		// generation window can be almost zero, which made a single round report
 		// hundreds of thousands of tokens per second in mTp.
-		if r.Model != model || r.Provider != provider || r.Time.Before(cutoff) || r.apiError() || r.Benchmark {
+		if r.routingModel() != model || r.Provider != provider || r.Time.Before(cutoff) || r.apiError() || r.Benchmark {
 			continue
 		}
 		if value := r.tokensPerSecond(); value > 0 {

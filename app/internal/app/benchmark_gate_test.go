@@ -143,3 +143,47 @@ func TestSubmitAppliesBenchmarkLimits(t *testing.T) {
 		t.Fatalf("duplicate submit = %d %q, want 202 /api/v2/jobs/9", w.Code, w.Header().Get("Location"))
 	}
 }
+
+// TestBenchmarkGateKeysAliasToBaseModel pins that a benchmark started through a
+// virtual alias shares the base model's slot and cooldown instead of pinging the
+// same providers twice.
+func TestBenchmarkGateKeysAliasToBaseModel(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	cfg := testConfig("https://upstream.test/api/v1")
+	const (
+		key   = "k-one"
+		base  = "deepseek/deepseek-chat"
+		alias = "orr/ds-alias"
+	)
+	cfg.Models[base] = providerConfig{Order: []string{"p1"}}
+	p := newTestProxy(t, cfg)
+	p.claimed[key] = true
+	p.keyStats(key).setVirtualModel(virtualModel{Model: alias, Base: base})
+	api := &managementAPI{p: p, jobs: []apiJob{
+		{ID: "1", Kind: "benchmarks", Model: alias, RealModel: base, KeyID: key, Status: "running"},
+	}}
+
+	if status, _, _ := api.benchmarkGateLocked(base, now); status != 409 {
+		t.Fatalf("benchmarkGateLocked(base) = %d while alias run active, want 409", status)
+	}
+
+	w := httptest.NewRecorder()
+	api.submit(w, key, base, "benchmarks", "")
+	if w.Code != 409 {
+		t.Fatalf("submit(base) = %d while alias run active, want 409", w.Code)
+	}
+
+	// A job's captured base identity survives an alias deleted mid-run.
+	p.keyStats(key).deleteVirtualModel(alias)
+	if status, _, _ := api.benchmarkGateLocked(base, now); status != 409 {
+		t.Fatalf("benchmarkGateLocked(base) = %d after alias deletion, want 409", status)
+	}
+	if all, _ := api.benchmarkRunning(base); !all {
+		t.Fatal("whole-model job stopped reporting after alias deletion")
+	}
+	cooling := &managementAPI{p: p}
+	cooling.recordBenchmarkCooldownLocked(api.jobRealModel(api.jobs[0]), now)
+	if status, _, _ := cooling.benchmarkGateLocked(base, now.Add(4*time.Second)); status != 429 {
+		t.Fatalf("benchmarkGateLocked(base) = %d during alias cooldown, want 429", status)
+	}
+}

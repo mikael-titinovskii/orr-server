@@ -55,7 +55,10 @@ type catalogSources struct {
 
 // serveModelCatalog lists the models in OpenRouter's latest public daily top 50
 // with their provider count, the provider-count trend from the community
-// endpoint archive, their catalog age, token share, and rank movement.
+// endpoint archive, their catalog age, token share, and rank movement. The
+// catalog is instance-wide and covers real configured models; per-key virtual
+// aliases are intentionally omitted (they appear in the Log and their traffic
+// is accounted under the alias).
 func (a *managementAPI) serveModelCatalog(w http.ResponseWriter, _ *http.Request) {
 	ids := a.routingModels()
 	entries, catalogPending := a.p.routing.modelCatalogFor(a.p.client, a.p.cfg.Upstream, a.p.cfg.openRouterKey())

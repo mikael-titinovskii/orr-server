@@ -27,6 +27,7 @@ import {
   type RoutingData,
   type SessionUser,
   type TimeWeight,
+  type VirtualModel,
 } from "./types";
 
 // The view types live in types.ts; re-exported here so existing imports keep
@@ -193,6 +194,7 @@ interface RawLogRecord {
   ts: string;
   key: string;
   model: string;
+  route_model?: string;
   provider: string;
   reason?: string;
   guard?: string;
@@ -301,6 +303,7 @@ export async function fetchLog(read: LogRead, signal?: AbortSignal): Promise<Log
     ts: record.ts,
     key: record.key,
     model: record.model,
+    routeModel: record.route_model,
     provider: record.provider,
     reason: record.reason,
     guard: record.guard,
@@ -495,6 +498,55 @@ export async function setDegradation(key: string, enabled: boolean): Promise<voi
  *  database, so they survive leaving the page and a restart. */
 export async function setFavorite(key: string, model: string, favorite: boolean): Promise<void> {
   await putJSON(withKey("/api/v2/favorites", key), { model, favorite });
+}
+
+/** The key's GET /v1/models shortlist. Empty means every upstream model is
+ *  advertised, which is the default. */
+export async function fetchClientModels(key: string, signal?: AbortSignal): Promise<string[]> {
+  const body = await getJSON<{ models: string[] | null }>(withKey("/api/v2/client-models", key), signal);
+  return body.models ?? [];
+}
+
+/** Add or remove one model from the key's client shortlist and return the
+ *  resulting list. */
+export async function setClientModel(key: string, model: string, enabled: boolean): Promise<string[]> {
+  const body = await putJSON<{ models: string[] }>(withKey("/api/v2/client-models", key), { model, enabled });
+  return body.models;
+}
+
+interface RawVirtualModel {
+  model?: string;
+  base?: string;
+}
+
+function virtualModels(raw: RawVirtualModel[] | null | undefined): VirtualModel[] {
+  return (raw ?? []).map((entry) => ({
+    model: entry.model ?? "",
+    base: entry.base ?? "",
+  }));
+}
+
+/** The key's virtual aliases. */
+export async function fetchVirtualModels(key: string, signal?: AbortSignal): Promise<VirtualModel[]> {
+  const body = await getJSON<{ models: RawVirtualModel[] | null }>(withKey("/api/v2/virtual-models", key), signal);
+  return virtualModels(body.models);
+}
+
+/** Create or update one virtual alias and return the resulting list. Pass
+ *  previous to rename an existing alias in place. */
+export async function saveVirtualModel(key: string, entry: VirtualModel, previous?: string): Promise<VirtualModel[]> {
+  const payload = previous ? { ...entry, previous } : entry;
+  const body = await putJSON<{ models: RawVirtualModel[] }>(withKey("/api/v2/virtual-models", key), payload);
+  return virtualModels(body.models);
+}
+
+/** Delete one virtual alias and return the resulting list. */
+export async function deleteVirtualModel(key: string, model: string): Promise<VirtualModel[]> {
+  const body = await request<{ models: RawVirtualModel[] }>(
+    withKey(withParams("/api/v2/virtual-models", { model }), key),
+    { method: "DELETE" },
+  );
+  return virtualModels(body.models);
 }
 
 // --- recent activity -------------------------------------------------------

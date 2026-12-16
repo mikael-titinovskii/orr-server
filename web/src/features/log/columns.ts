@@ -44,7 +44,7 @@ function cachePercent(record: LogRecord): string {
 export const COLUMNS: Column[] = [
   { id: "date", label: "Date", hint: "Calendar day the proxy received the request, with its ISO week number", align: "left", value: (r) => r.date },
   { id: "time", label: "Time", hint: "When the proxy received the request", align: "left", value: (r) => r.time },
-  { id: "model", label: "Model", hint: "Model requested", align: "left", value: (r) => r.model },
+  { id: "model", label: "Model", hint: "Model requested; for a virtual alias, hover to see its base model", align: "left", value: (r) => r.model, cellHint: (r) => (r.routeModel && r.routeModel !== r.model ? `Routed to ${r.routeModel}` : "") },
   { id: "provider", label: "Provider", hint: "Endpoint the request was routed to", align: "left", value: (r) => r.provider },
   { id: "reason", label: "Reason", hint: "Reasoning effort requested for the call; blank means none was set", align: "left", value: (r) => r.reason ?? "" },
   { id: "guard", label: "Guard", hint: "Guardrail outcome: blk blocked, obs observed, n/a could not answer, skip waived", align: "left", value: (r) => r.guard ?? "", cellHint: (r) => (r.guard ? guardHint(r.guard) : "") },

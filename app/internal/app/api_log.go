@@ -33,6 +33,7 @@ type apiLogRecord struct {
 	TS         string  `json:"ts"`
 	Key        string  `json:"key"`
 	Model      string  `json:"model"`
+	RouteModel string  `json:"route_model,omitempty"`
 	Provider   string  `json:"provider"`
 	Reason     string  `json:"reason,omitempty"`
 	Guard      string  `json:"guard,omitempty"`
@@ -333,6 +334,7 @@ func logHaystack(record requestRecord) string {
 		record.Time.Local().Format("15:04:05"),
 		record.KeyID,
 		record.Model,
+		record.RouteModel,
 		record.Provider,
 		record.ReasoningEffort,
 		logGuardCell(record),
@@ -349,6 +351,7 @@ func logRecordOf(record requestRecord) apiLogRecord {
 		TS:         record.Time.UTC().Format(time.RFC3339),
 		Key:        record.KeyID,
 		Model:      record.Model,
+		RouteModel: record.RouteModel,
 		Provider:   record.Provider,
 		Reason:     record.ReasoningEffort,
 		Guard:      logGuardCell(record),

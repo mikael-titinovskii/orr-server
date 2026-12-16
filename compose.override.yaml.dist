@@ -8,8 +8,8 @@
 #
 # The base file keeps Postgres on the compose network. The override below
 # publishes it on the host so `make api` (a native `orr serve`) and the Go tests
-# reach it without running the app in a container. The port avoids the usual
-# 5432, so a local Postgres does not collide.
+# reach it without running the app in a container. The port avoids v1 (8787) and
+# the usual 5432.
 #
 # It also adds the dev UI: Vite in its own container, so `make up` serves the
 # whole stack. The container installs its own node_modules (a named volume)

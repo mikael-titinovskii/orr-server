@@ -48,7 +48,7 @@ echo "watching cmd/ and internal/ for changes (Ctrl-C to stop)…"
 
 while true; do
 	sleep 1
-	changed=$(find cmd internal -name '*.go' -newer "$STAMP" -print -quit 2>/dev/null || true)
+	changed=$(find cmd internal \( -name '*.go' -o -name '*.sql' \) -newer "$STAMP" -print -quit 2>/dev/null || true)
 	if [ -n "$changed" ]; then
 		echo "change: $changed — rebuilding…"
 		if go build -o "$BIN" ./cmd/orr; then

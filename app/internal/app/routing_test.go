@@ -125,6 +125,32 @@ func TestProviderTagMatchesPinnedVariantForSameProviderName(t *testing.T) {
 	}
 }
 
+// TestResolveProviderForUsesTheRequestsOwnPin pins that a response carrying only
+// a provider display name is labelled with the endpoint the request key pinned,
+// not with whichever endpoint of that provider the instance order ranks first.
+func TestResolveProviderForUsesTheRequestsOwnPin(t *testing.T) {
+	const (
+		model = "deepseek/deepseek-v4.1-flash-1017"
+		work  = "work-key"
+	)
+	routing := newRoutingState(map[string]providerConfig{model: {
+		Order: []string{"together/spot", "together/fast"},
+	}}, time.Hour)
+	routing.endpointCache[model] = []endpointMeta{
+		{Tag: "together/spot", ProviderName: "Together"},
+		{Tag: "together/fast", ProviderName: "Together"},
+	}
+	routing.nameMap[model] = map[string]string{"Together": "together/spot"}
+	routing.pinFor(work, model, "together/fast")
+
+	if tag, _ := routing.resolveProviderFor(work, model, "Together"); tag != "together/fast" {
+		t.Fatalf("request key resolved to %q, want together/fast", tag)
+	}
+	if tag, _ := routing.resolveProvider(model, "Together"); tag == "together/fast" {
+		t.Fatalf("the default scope borrowed another key's pin: %q", tag)
+	}
+}
+
 func TestRateLimitFailoverMovesOnlyAutomaticPin(t *testing.T) {
 	const model = "author/model"
 	routing := newRoutingState(map[string]providerConfig{model: {

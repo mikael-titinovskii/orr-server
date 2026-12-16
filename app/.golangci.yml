@@ -49,8 +49,8 @@ linters:
   exclusions:
     generated: lax
     rules:
-      # Test files may be long and branchy; their structure is governed by
-      # REFACTOR.md § Test suite, not by the size/complexity linters.
+      # Test files may be long and branchy; their structure is not governed
+      # by the size/complexity linters.
       - path: _test\.go
         linters:
           - funlen

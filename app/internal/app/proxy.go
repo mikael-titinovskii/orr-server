@@ -142,6 +142,24 @@ func newProxy(cfg config) (*proxy, error) {
 			ExpectContinueTimeout: time.Second,
 		}},
 	}
+	// Virtual aliases read their base model's endpoints, quality, and benchmark
+	// pool, while pins and refusals stay keyed by the alias itself.
+	p.routing.virtualBase = func(keyID, model string) (string, bool) {
+		entry, ok := p.keyStats(keyID).virtualModel(model)
+		if !ok {
+			return "", false
+		}
+		return entry.Base, true
+	}
+	// The registry document answers for the key its fetch names, so a client
+	// shortlist also narrows what kimi-code imports; an unnamed fetch uses the
+	// instance scope.
+	p.registry.shortlist = func(r *http.Request) []string {
+		return p.keyStats(p.registryKeyID(r)).clientModelsSnapshot()
+	}
+	p.registry.virtuals = func(r *http.Request) []virtualModel {
+		return p.keyStats(p.registryKeyID(r)).virtualModelsSnapshot()
+	}
 	return p, nil
 }
 
@@ -422,6 +440,31 @@ func (p *proxy) requestKeyID(r *http.Request) string {
 	return p.keyIdentity(token)
 }
 
+// registryKeyID names the key a /registry.json fetch is for. kimi-code stores
+// the credential a registry was imported with and sends it as a Bearer token on
+// refresh; ?key= is the explicit alternative for a public registry. Neither
+// names one, so the fetch is answered by the instance scope.
+func (p *proxy) registryKeyID(r *http.Request) string {
+	if value := strings.TrimSpace(r.URL.Query().Get("key")); value != "" {
+		// The registry URL's ?key= is usually the raw client token (hashed like
+		// a Bearer credential), but accept the management API's key hash too: a
+		// caller that already named a key by its hash should get the same view.
+		// Only a claimed key id is returned; the endpoint is unauthenticated, so
+		// an unknown value must not reach scope creation.
+		if p.isClaimed(value) {
+			return value
+		}
+		if id := p.keyIdentity(value); p.isClaimed(id) {
+			return id
+		}
+		return ""
+	}
+	if id := p.requestKeyID(r); p.isClaimed(id) {
+		return id
+	}
+	return ""
+}
+
 // loadClaimedKeys fills the proxy's allow-set from the database at startup.
 func (p *proxy) loadClaimedKeys() {
 	if p.cfg.db == nil {
@@ -475,6 +518,10 @@ type forwardState struct {
 	namedEndpoints int
 	target         url.URL
 	maxAttempts    int
+	// virtual is the alias this request was resolved from, if any. It is
+	// carried across re-prepared attempts so failover keeps the alias identity
+	// while the upstream body continues to name the base model.
+	virtual *virtualModel
 
 	resp      *http.Response
 	errorBody []byte
@@ -510,7 +557,12 @@ func (p *proxy) forward(w http.ResponseWriter, incoming *http.Request) (requestR
 		return fs.record, err
 	}
 	fs.target = upstreamTarget(p.upstream, incoming)
-	fs.maxAttempts = forwardAttemptLimit(p.routing, fs.record.Model, fs.record.Provider)
+	fs.maxAttempts = forwardAttemptLimit(p.routing, fs.record.routingModel(), fs.record.Provider)
+	if fs.virtual != nil {
+		if endpoints := len(p.routing.endpoints(fs.virtual.Base)); endpoints > fs.maxAttempts {
+			fs.maxAttempts = endpoints
+		}
+	}
 
 	if stopped, err := p.runForwardAttempts(fs); stopped {
 		return fs.record, err
@@ -526,6 +578,145 @@ func upstreamTarget(base *url.URL, incoming *http.Request) url.URL {
 	target.Path = strings.TrimRight(base.Path, "/") + strings.TrimPrefix(incoming.URL.Path, "/v1")
 	target.RawQuery = incoming.URL.RawQuery
 	return target
+}
+
+// clientModelListLimit bounds the body filtered for GET /v1/models. The list is
+// a few hundred kilobytes; the cap keeps a mistaken upstream from buffering
+// without limit.
+const clientModelListLimit = 8 << 20
+
+// filterClientModels answers GET /v1/models from the upstream body filtered to
+// the request key's shortlist. It reports handled=false when the request is not
+// a successful model list or the key has no shortlist, leaving the ordinary
+// passthrough in place. A body that is not the expected JSON shape is forwarded
+// unchanged rather than dropped, so a shortlist never makes the answer worse.
+func (p *proxy) filterClientModels(fs *forwardState) (bool, error) {
+	if fs.incoming.Method != http.MethodGet || fs.incoming.URL.Path != "/v1/models" {
+		return false, nil
+	}
+	if fs.resp.StatusCode < 200 || fs.resp.StatusCode >= 300 {
+		return false, nil
+	}
+	shortlist := fs.st.clientModelsSnapshot()
+	virtuals := fs.st.virtualModelsSnapshot()
+	if len(shortlist) == 0 && len(virtuals) == 0 {
+		return false, nil
+	}
+	defer fs.resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(fs.resp.Body, clientModelListLimit+1))
+	if err != nil {
+		writeError(fs.w, http.StatusBadGateway, "could not read the model list")
+		fs.record.fail(fs.started, http.StatusBadGateway)
+		return true, nil
+	}
+	if len(body) > clientModelListLimit {
+		// Too large to filter: forward the upstream answer unchanged rather than
+		// truncating it into invalid JSON with a rewritten Content-Length.
+		copyHeaders(fs.w.Header(), fs.resp.Header)
+		fs.w.WriteHeader(fs.resp.StatusCode)
+		if _, err := fs.w.Write(body); err != nil {
+			fs.record.Duration, fs.record.Err = p.now().Sub(fs.started), true
+			return true, err
+		}
+		if _, err := io.Copy(fs.w, fs.resp.Body); err != nil {
+			fs.record.Duration, fs.record.Err = p.now().Sub(fs.started), true
+			return true, err
+		}
+		fs.record.Duration = p.now().Sub(fs.started)
+		return true, nil
+	}
+	filtered, ok := filterModelListBody(body, shortlist, virtuals)
+	if !ok {
+		filtered = body
+	}
+	copyHeaders(fs.w.Header(), fs.resp.Header)
+	// The filtered body is written in one piece, so the upstream length no
+	// longer applies.
+	fs.w.Header().Set("Content-Length", strconv.Itoa(len(filtered)))
+	fs.w.WriteHeader(fs.resp.StatusCode)
+	if _, err := fs.w.Write(filtered); err != nil {
+		fs.record.Duration, fs.record.Err = p.now().Sub(fs.started), true
+		return true, err
+	}
+	fs.record.Duration = p.now().Sub(fs.started)
+	return true, nil
+}
+
+// filterModelListBody keeps the {"data":[...]} entries whose id is in the
+// shortlist, preserving the upstream order and every other top-level field. It
+// reports false for a body it does not recognize.
+func filterModelListBody(body []byte, shortlist []string, virtuals []virtualModel) ([]byte, bool) {
+	var payload map[string]json.RawMessage
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, false
+	}
+	raw, ok := payload["data"]
+	if !ok {
+		return nil, false
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, false
+	}
+	var allowed map[string]bool
+	if len(shortlist) > 0 {
+		allowed = make(map[string]bool, len(shortlist))
+		for _, model := range shortlist {
+			allowed[model] = true
+		}
+	}
+	bases := make(map[string]bool, len(virtuals))
+	for _, entry := range virtuals {
+		bases[entry.Base] = true
+	}
+	templates := make(map[string]map[string]any, len(bases))
+	present := make(map[string]bool, len(entries))
+	kept := make([]json.RawMessage, 0, len(entries)+len(virtuals))
+	for _, entry := range entries {
+		var header struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(entry, &header) != nil {
+			continue
+		}
+		present[header.ID] = true
+		if allowed == nil || allowed[header.ID] {
+			kept = append(kept, entry)
+		}
+		if bases[header.ID] {
+			var object map[string]any
+			if json.Unmarshal(entry, &object) == nil {
+				templates[header.ID] = object
+			}
+		}
+	}
+	for _, entry := range virtuals {
+		if present[entry.Model] {
+			continue
+		}
+		object := map[string]any{"object": "model"}
+		for key, value := range templates[entry.Base] {
+			object[key] = value
+		}
+		object["id"] = entry.Model
+		object["name"] = entry.Model
+		encoded, err := json.Marshal(object)
+		if err != nil {
+			continue
+		}
+		kept = append(kept, encoded)
+		present[entry.Model] = true
+	}
+	data, err := json.Marshal(kept)
+	if err != nil {
+		return nil, false
+	}
+	payload["data"] = data
+	filtered, err := json.Marshal(payload)
+	if err != nil {
+		return nil, false
+	}
+	return filtered, true
 }
 
 // newUpstreamRequest builds the request orr sends upstream from a client's
@@ -576,10 +767,10 @@ func (p *proxy) prepareForwardRequest(fs *forwardState) (bool, error) {
 	// one candidate.
 	namedEndpoints := 0
 	if loop.MutablePaths[incoming.URL.Path] && incoming.Method == http.MethodPost {
-		pr, err := prepareRequestForKey(fs.scoped, incoming.Body, p.routing, incoming.URL.Path)
+		pr, err := p.prepareRequestFor(fs.scoped, incoming.Body, incoming.URL.Path, nil)
 		modified = pr.body
 		namedEndpoints = pr.namedEndpoints
-		fs.record.applyPrepared(pr)
+		fs.applyPrepared(pr)
 		if err != nil {
 			status := http.StatusBadRequest
 			if errors.Is(err, errRequestBodyTooLarge) {
@@ -590,7 +781,7 @@ func (p *proxy) prepareForwardRequest(fs *forwardState) (bool, error) {
 			return true, nil
 		}
 		model, provider := pr.model, pr.provider
-		p.routing.setCurrentModel(model)
+		p.routing.setCurrentModel(pr.routeModel)
 		// With no manual or measured pin, the first routable provider is the
 		// automatic choice. prepareRequest reports the raw configured head, which
 		// may be a provider already blocked for this account, so choose through
@@ -603,10 +794,10 @@ func (p *proxy) prepareForwardRequest(fs *forwardState) (bool, error) {
 		}
 		if p.routing.ensureAutoPinFor(fs.scoped, model, candidate) {
 			fs.st.setAutoPin(model, candidate)
-			pr, err := prepareRequestForKey(fs.scoped, bytes.NewReader(modified), p.routing, incoming.URL.Path)
+			pr, err := p.prepareRequestFor(fs.scoped, bytes.NewReader(modified), incoming.URL.Path, &carriedRoute{model: pr.model, virtual: pr.virtual})
 			modified = pr.body
 			namedEndpoints = pr.namedEndpoints
-			fs.record.applyPrepared(pr)
+			fs.applyPrepared(pr)
 			if err != nil {
 				writeError(fs.w, http.StatusBadRequest, err.Error())
 				fs.record.fail(fs.started, http.StatusBadRequest)
@@ -615,8 +806,9 @@ func (p *proxy) prepareForwardRequest(fs *forwardState) (bool, error) {
 			model = pr.model
 		}
 		// Daily discovery and benchmarks improve later requests. They must never
-		// hold this user request behind catalog or benchmark latency.
-		p.prepareDailyModel(model)
+		// hold this user request behind catalog or benchmark latency. A virtual
+		// alias discovers its base model's endpoints and measurements.
+		p.prepareDailyModel(pr.routeModel)
 		fs.body = bytes.NewReader(modified)
 	}
 	fs.modified = modified
@@ -808,23 +1000,24 @@ func (p *proxy) runForwardAttempts(fs *forwardState) (bool, error) {
 				break
 			}
 			providerFailoverActive = true
+			routeModel := record.routingModel()
 			if attempt >= fs.maxAttempts || fs.modified == nil || replacement == "" {
-				p.startProviderRecovery(record.Model)
+				p.startProviderRecovery(routeModel)
 				break
 			}
-			pr, prepareErr := prepareRequestForKey(fs.scoped, bytes.NewReader(fs.modified), p.routing, incoming.URL.Path)
+			pr, prepareErr := p.prepareRequestFor(fs.scoped, bytes.NewReader(fs.modified), incoming.URL.Path, &carriedRoute{model: record.Model, virtual: fs.virtual})
 			if prepareErr != nil || pr.provider == record.Provider {
-				p.startProviderRecovery(record.Model)
+				p.startProviderRecovery(routeModel)
 				break
 			}
 			resp.Body.Close()
 			fs.modified = pr.body
 			fs.namedEndpoints = pr.namedEndpoints
 			fs.body = bytes.NewReader(fs.modified)
-			record.applyPrepared(pr)
+			fs.applyPrepared(pr)
 			record.RateLimited, record.ProviderUnavailable, record.ProviderFailureHandled = false, false, false
 			errorBody = nil
-			p.startProviderRecovery(record.Model)
+			p.startProviderRecovery(routeModel)
 			continue
 		}
 		record.Blocked, record.BlockedReason = true, refusal.Reason
@@ -853,7 +1046,7 @@ func (p *proxy) runForwardAttempts(fs *forwardState) (bool, error) {
 		// provider does not cost the client a failed request. The refused
 		// attempt is not recorded: the client sent one request and gets one
 		// answer, so the stats record describes the answer they received.
-		pr, prepareErr := prepareRequestForKey(fs.scoped, bytes.NewReader(fs.modified), p.routing, incoming.URL.Path)
+		pr, prepareErr := p.prepareRequestFor(fs.scoped, bytes.NewReader(fs.modified), incoming.URL.Path, &carriedRoute{model: record.Model, virtual: fs.virtual})
 		if prepareErr != nil || pr.provider == record.Provider {
 			// Nothing else to route to; the refusal is the honest answer.
 			break
@@ -862,7 +1055,7 @@ func (p *proxy) runForwardAttempts(fs *forwardState) (bool, error) {
 		fs.modified = pr.body
 		fs.namedEndpoints = pr.namedEndpoints
 		fs.body = bytes.NewReader(fs.modified)
-		record.applyPrepared(pr)
+		fs.applyPrepared(pr)
 		record.Blocked, record.BlockedReason = false, ""
 		errorBody = nil
 	}
@@ -883,8 +1076,12 @@ func (p *proxy) finalizeForward(fs *forwardState) (requestRecord, error) {
 	namedEndpoints := fs.namedEndpoints
 	record.Status = resp.StatusCode
 	record.Err = resp.StatusCode < 200 || resp.StatusCode >= 300
+	fs.record.Status, fs.record.Err = record.Status, record.Err
 	if record.Err {
 		logUpstreamError(incoming.Method, incoming.URL.Path, record, resp.StatusCode, errorBody, len(modified))
+	}
+	if handled, err := p.filterClientModels(fs); handled {
+		return fs.record, err
 	}
 	var firstToken *firstTokenClock
 	if !record.Err {
@@ -989,7 +1186,11 @@ func (p *proxy) finalizeForward(fs *forwardState) (requestRecord, error) {
 	routedModel, routedProvider := record.Model, record.Provider
 	summary := summarizeInto(&record, tail)
 	if summary.model != "" {
-		record.Model = summary.model
+		if record.RouteModel != "" {
+			record.RouteModel = summary.model
+		} else {
+			record.Model = summary.model
+		}
 	}
 	if summary.provider != "" {
 		record.Provider = summary.provider
@@ -1039,7 +1240,10 @@ func (p *proxy) finalizeForward(fs *forwardState) (requestRecord, error) {
 		record.Err = true
 	}
 	if summary.providerReported && record.Model != "" && record.Provider != "" && !record.Err {
-		provider, _ := p.routing.resolveProvider(record.Model, record.Provider)
+		// Resolve the reported display name against the request key's routing,
+		// not the instance's: a pin on "together/fast" must label the row fast
+		// even when the default order would rank "together/spot" first.
+		provider, _ := p.routing.resolveProviderFor(fs.scoped, record.Model, record.Provider)
 		record.Provider = provider
 	}
 	if !record.Err && record.Model != "" && record.Provider != "" {
@@ -1049,8 +1253,8 @@ func (p *proxy) finalizeForward(fs *forwardState) (requestRecord, error) {
 		// re-probe the provider.
 		p.noteRoutableFor(fs.scoped, record.Model, record.Provider)
 	}
-	if record.Model != "" && p.trackEndpoints {
-		go p.routing.refreshEndpoints(record.Model, p.client, p.cfg.Upstream, p.cfg.openRouterKey())
+	if routeModel := record.routingModel(); routeModel != "" && p.trackEndpoints {
+		go p.routing.refreshEndpoints(routeModel, p.client, p.cfg.Upstream, p.cfg.openRouterKey())
 	}
 	return record, nil
 }
@@ -1194,18 +1398,20 @@ func (p *proxy) loopContinuation(ctx context.Context, path string, target url.UR
 // handled inside the forwarding loop so the request can be replayed; this
 // post-response path handles successful resets and errors found in a stream.
 func (p *proxy) observeProviderFailure(record requestRecord) {
+	routeModel := record.routingModel()
 	if record.Benchmark || record.ProviderFailureHandled || record.Model == "" || record.Provider == "" || record.guardrailRefusal() {
 		return
 	}
+	keyID := p.scopedKey(record.KeyID)
 	if record.ProviderUnavailable {
-		if _, failedOver := p.providerUnavailableReplacementFor(p.scopedKey(record.KeyID), record.Model, record.Provider); failedOver {
-			p.startProviderRecovery(record.Model)
+		if _, failedOver := p.providerUnavailableReplacementFor(keyID, record.Model, record.Provider); failedOver {
+			p.startProviderRecovery(routeModel)
 		}
 		return
 	}
 	if record.RateLimited {
-		if _, thresholdReached := p.rateLimitReplacementFor(p.scopedKey(record.KeyID), record.Model, record.Provider, false); thresholdReached {
-			p.startProviderRecovery(record.Model)
+		if _, thresholdReached := p.rateLimitReplacementFor(keyID, record.Model, record.Provider, false); thresholdReached {
+			p.startProviderRecovery(routeModel)
 		}
 		return
 	}
@@ -1214,7 +1420,7 @@ func (p *proxy) observeProviderFailure(record requestRecord) {
 	delete(p.rateLimitRuns, key)
 	p.rateLimitMu.Unlock()
 	if !record.Err {
-		p.routing.clearProviderUnavailableFor(p.scopedKey(record.KeyID), record.Model, record.Provider, record.Time)
+		p.routing.clearProviderUnavailableFor(keyID, record.Model, record.Provider, record.Time)
 	}
 }
 
@@ -1576,16 +1782,47 @@ func syncPersistedAutomaticPinForKey(routing *routingState, stats *stats, keyID,
 type preparedRequest struct {
 	body            []byte
 	model           string
+	routeModel      string
+	virtual         *virtualModel
 	provider        string
 	toolCalls       int
 	reasoningEffort string
 	namedEndpoints  int
 }
 
+// carriedRoute preserves a request's resolved identity when a modified body is
+// prepared again for a retry. The modified body already names the base model,
+// so without this the alias would be lost on failover.
+type carriedRoute struct {
+	model   string
+	virtual *virtualModel
+}
+
+type prepareDeps struct {
+	lookupVirtual func(model string) (virtualModel, bool)
+}
+
+func (p *proxy) prepareRequestFor(keyID string, body io.Reader, path string, carried *carriedRoute) (preparedRequest, error) {
+	deps := prepareDeps{
+		lookupVirtual: func(model string) (virtualModel, bool) { return p.keyStats(keyID).virtualModel(model) },
+	}
+	return prepareRequestForKeyWith(keyID, body, p.routing, path, deps, carried)
+}
+
 // applyPrepared copies the routing-relevant fields a prepare produced into the
 // record. The body is not a record field; the caller keeps it for a re-route.
 func (r *requestRecord) applyPrepared(pr preparedRequest) {
 	r.Model, r.Provider, r.ToolCalls, r.ReasoningEffort = pr.model, pr.provider, pr.toolCalls, pr.reasoningEffort
+	if pr.virtual != nil {
+		r.RouteModel = pr.routeModel
+	} else {
+		r.RouteModel = ""
+	}
+}
+
+func (fs *forwardState) applyPrepared(pr preparedRequest) {
+	fs.record.applyPrepared(pr)
+	fs.virtual = pr.virtual
 }
 
 // fail records a response orr wrote to the client itself. The 4xx/5xx is the
@@ -1601,107 +1838,168 @@ func prepareRequest(body io.Reader, routing *routingState, path string) (prepare
 }
 
 func prepareRequestForKey(keyID string, body io.Reader, routing *routingState, path string) (preparedRequest, error) {
+	return prepareRequestForKeyWith(keyID, body, routing, path, prepareDeps{}, nil)
+}
+
+func prepareRequestForKeyWith(keyID string, body io.Reader, routing *routingState, path string, deps prepareDeps, carried *carriedRoute) (preparedRequest, error) {
+	payload, err := readRequestBodyPayload(body)
+	if err != nil {
+		return preparedRequest{}, err
+	}
+	requested, _ := payload["model"].(string)
+	displayModel, routeModel, virtual := resolveVirtualRoute(requested, deps, carried)
+	if virtual != nil {
+		payload["model"] = routeModel
+	}
+	reasoningEffort := captureReasoningEffort(payload)
+	applyRequestUsage(payload, path)
+	toolCalls := requestToolCalls(payload)
+	selected, namedEndpoints, err := injectProviderRouting(payload, keyID, displayModel, routeModel, virtual, routing)
+	pr := preparedRequest{
+		model: displayModel, routeModel: routeModel, virtual: virtual, provider: selected,
+		toolCalls: toolCalls, reasoningEffort: reasoningEffort, namedEndpoints: namedEndpoints,
+	}
+	if err != nil {
+		return pr, err
+	}
+	encoded, err := encodeRequestPayload(payload)
+	if err != nil {
+		return pr, fmt.Errorf("encode request body: %w", err)
+	}
+	pr.body = encoded
+	return pr, nil
+}
+
+func readRequestBodyPayload(body io.Reader) (map[string]any, error) {
 	data, err := io.ReadAll(io.LimitReader(body, maxRequestBodyBytes+1))
 	if err != nil {
-		return preparedRequest{}, fmt.Errorf("read request body: %w", err)
+		return nil, fmt.Errorf("read request body: %w", err)
 	}
 	if len(data) > maxRequestBodyBytes {
-		return preparedRequest{}, errRequestBodyTooLarge
+		return nil, errRequestBodyTooLarge
 	}
 	var payload map[string]any
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	if err := decoder.Decode(&payload); err != nil {
-		return preparedRequest{}, fmt.Errorf("request body must be valid JSON: %w", err)
+		return nil, fmt.Errorf("request body must be valid JSON: %w", err)
 	}
 	if payload == nil {
-		return preparedRequest{}, fmt.Errorf("request body must be a JSON object")
+		return nil, fmt.Errorf("request body must be a JSON object")
 	}
-	model, _ := payload["model"].(string)
+	return payload, nil
+}
 
-	// Reasoning effort levels (e.g. "low", "medium", "high", "xhigh") are
-	// requested per call, so they are captured from the request body. OpenAI
-	// chat completions send it as a top-level reasoning_effort field, while the
-	// Responses API nests it under reasoning.effort.
-	reasoningEffort := ""
-	if effort, ok := payload["reasoning_effort"].(string); ok {
-		reasoningEffort = effort
+func resolveVirtualRoute(requested string, deps prepareDeps, carried *carriedRoute) (string, string, *virtualModel) {
+	if carried != nil && carried.virtual != nil {
+		entry := *carried.virtual
+		return carried.model, entry.Base, &entry
 	}
-	if reasoningEffort == "" {
-		if reasoning, ok := payload["reasoning"].(map[string]any); ok {
-			if effort, ok := reasoning["effort"].(string); ok {
-				reasoningEffort = effort
-			}
+	if deps.lookupVirtual != nil {
+		if entry, ok := deps.lookupVirtual(requested); ok {
+			copied := entry
+			return requested, copied.Base, &copied
 		}
 	}
+	return requested, requested, nil
+}
 
+// captureReasoningEffort reads the per-call effort from either the top-level
+// reasoning_effort field or the Responses API's nested reasoning.effort.
+func captureReasoningEffort(payload map[string]any) string {
+	if effort, ok := payload["reasoning_effort"].(string); ok && effort != "" {
+		return effort
+	}
+	if reasoning, ok := payload["reasoning"].(map[string]any); ok {
+		if effort, ok := reasoning["effort"].(string); ok {
+			return effort
+		}
+	}
+	return ""
+}
+
+func applyRequestUsage(payload map[string]any, path string) {
 	switch path {
 	case "/v1/chat/completions":
 		payload["usage"] = map[string]any{"include": true}
 	case "/v1/responses":
 		include, _ := payload["include"].([]any)
-		hasUsage := false
 		for _, item := range include {
 			if s, ok := item.(string); ok && s == "usage" {
-				hasUsage = true
-				break
+				return
 			}
 		}
-		if !hasUsage {
-			payload["include"] = append(include, "usage")
-		}
+		payload["include"] = append(include, "usage")
 	}
+}
 
-	toolCalls := 0
+func requestToolCalls(payload map[string]any) int {
 	if tools, ok := payload["tools"].([]any); ok {
-		toolCalls = len(tools)
+		return len(tools)
 	}
+	return 0
+}
 
-	provider, configured := routing.modelConfig(model)
-	selected := routing.pinnedProviderFor(keyID, model)
+// injectProviderRouting chooses the request's provider and writes orr's
+// provider block into payload. namedEndpoints is how many endpoints that block
+// names, so a refusal can be attributed only when there is exactly one.
+func injectProviderRouting(payload map[string]any, keyID, displayModel, routeModel string, virtual *virtualModel, routing *routingState) (string, int, error) {
+	provider, configured := routing.configFor(keyID, displayModel)
+	selected := routing.pinnedProviderFor(keyID, displayModel)
+	if virtual != nil && selected == "" {
+		// A virtual alias with no live pin follows the base model's order
+		// after blocked/unavailable providers are demoted, including when a
+		// refusal reroutes the request inside the attempt loop.
+		selected = routing.activeFor(keyID, displayModel, nil)
+	}
 	if !configured {
-		if _, err := routing.ensureModel(model); err != nil {
-			return preparedRequest{model: model, provider: selected, toolCalls: toolCalls, reasoningEffort: reasoningEffort}, err
+		target := displayModel
+		if virtual != nil {
+			target = routeModel
 		}
-		provider, configured = routing.modelConfig(model)
+		if _, err := routing.ensureModel(target); err != nil {
+			return selected, 0, err
+		}
+		provider, configured = routing.configFor(keyID, displayModel)
 	}
-	// namedEndpoints counts how many endpoints the injected provider block
-	// names, so a routing refusal can be attributed only when there is exactly
-	// one candidate to blame. A pin names one provider with fallbacks off; an
-	// unpinned request names its whole order.
+	if !configured || (!hasRouting(provider) && selected == "") {
+		return selected, 0, nil
+	}
 	namedEndpoints := 0
-	if configured && (hasRouting(provider) || selected != "") {
-		switch {
-		case selected != "":
-			provider.Order = nil
-			provider.Only = []string{selected}
-			allowFallbacks := false
-			provider.AllowFallbacks = &allowFallbacks
-			namedEndpoints = 1
-		case len(provider.Order) > 0:
-			selected = provider.Order[0]
-			namedEndpoints = len(provider.Order)
-		case len(provider.Only) > 0:
-			selected = provider.Only[0]
-			namedEndpoints = len(provider.Only)
-		}
-		encoded, err := json.Marshal(provider)
-		if err != nil {
-			return preparedRequest{model: model, provider: selected, toolCalls: toolCalls, reasoningEffort: reasoningEffort, namedEndpoints: namedEndpoints}, fmt.Errorf("encode provider config: %w", err)
-		}
-		var value map[string]any
-		if err := json.Unmarshal(encoded, &value); err != nil {
-			return preparedRequest{model: model, provider: selected, toolCalls: toolCalls, reasoningEffort: reasoningEffort, namedEndpoints: namedEndpoints}, err
-		}
-		payload["provider"] = value
+	switch {
+	case selected != "":
+		provider.Order = nil
+		provider.Only = []string{selected}
+		allowFallbacks := false
+		provider.AllowFallbacks = &allowFallbacks
+		namedEndpoints = 1
+	case len(provider.Order) > 0:
+		selected = provider.Order[0]
+		namedEndpoints = len(provider.Order)
+	case len(provider.Only) > 0:
+		selected = provider.Only[0]
+		namedEndpoints = len(provider.Only)
 	}
+	encoded, err := json.Marshal(provider)
+	if err != nil {
+		return selected, namedEndpoints, fmt.Errorf("encode provider config: %w", err)
+	}
+	var value map[string]any
+	if err := json.Unmarshal(encoded, &value); err != nil {
+		return selected, namedEndpoints, err
+	}
+	payload["provider"] = value
+	return selected, namedEndpoints, nil
+}
+
+func encodeRequestPayload(payload map[string]any) ([]byte, error) {
 	var buf bytes.Buffer
 	encoder := json.NewEncoder(&buf)
 	encoder.SetEscapeHTML(false)
 	if err := encoder.Encode(payload); err != nil {
-		return preparedRequest{model: model, provider: selected, toolCalls: toolCalls, reasoningEffort: reasoningEffort, namedEndpoints: namedEndpoints}, fmt.Errorf("encode request body: %w", err)
+		return nil, err
 	}
-	return preparedRequest{body: buf.Bytes(), model: model, provider: selected, toolCalls: toolCalls, reasoningEffort: reasoningEffort, namedEndpoints: namedEndpoints}, nil
+	return buf.Bytes(), nil
 }
 
 type responseSummary struct {

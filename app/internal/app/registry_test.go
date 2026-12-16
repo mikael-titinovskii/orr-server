@@ -167,6 +167,50 @@ func TestModelRegistryServeJSONProviderID(t *testing.T) {
 	}
 }
 
+// TestModelRegistryShortlistFiltersModelsPerRequest pins that a registry fetch
+// naming a key advertises only that key's shortlist, and that the shared cached
+// document is not narrowed for the next reader.
+func TestModelRegistryShortlistFiltersModelsPerRequest(t *testing.T) {
+	catalog := `{"data":[{"id":"model-a","name":"A"},{"id":"model-b","name":"B"}]}`
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return response(http.StatusOK, catalog), nil
+	})}
+	reg := newModelRegistry(client, "https://openrouter.ai/api/v1", "sk-test", "127.0.0.1:8788", "", "openrouter", time.Minute)
+	reg.shortlist = func(req *http.Request) []string {
+		if req.URL.Query().Get("key") == "short" {
+			return []string{"model-b"}
+		}
+		return nil
+	}
+
+	models := func(path string) map[string]json.RawMessage {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		reg.ServeJSON(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s: status = %d", path, rec.Code)
+		}
+		var doc map[string]struct {
+			Models map[string]json.RawMessage `json:"models"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &doc); err != nil {
+			t.Fatalf("%s: decode: %v", path, err)
+		}
+		return doc["openrouter"].Models
+	}
+
+	filtered := models("/registry.json?key=short")
+	if len(filtered) != 1 {
+		t.Fatalf("shortlisted fetch carries %d models, want 1", len(filtered))
+	}
+	if _, ok := filtered["model-b"]; !ok {
+		t.Fatalf("shortlisted fetch is missing model-b: %v", filtered)
+	}
+	if full := models("/registry.json"); len(full) != 2 {
+		t.Fatalf("the cached document was narrowed: %d models, want 2", len(full))
+	}
+}
+
 func TestRegistryRefreshAndFailureBackoff(t *testing.T) {
 	for _, badBody := range []string{`{"data":[]}`, `{}`, `null`, `{"data":[{"id":" "}]}`, `invalid JSON`} {
 		t.Run(badBody, func(t *testing.T) {
@@ -404,5 +448,30 @@ func TestFetchCatalogModelsListsSearchableIDs(t *testing.T) {
 		if models[i] != want[i] {
 			t.Fatalf("models = %v, want %v", models, want)
 		}
+	}
+}
+
+// TestRegistryKeyIDAcceptsRawTokenAndHash pins that a registry fetch can name
+// the key either by its raw token (hashed like a Bearer credential) or by the
+// management API's key hash.
+func TestRegistryKeyIDAcceptsRawTokenAndHash(t *testing.T) {
+	p := &proxy{cfg: config{}, claimed: map[string]bool{}}
+	const raw = "sk-or-test-token"
+	hash := p.keyIdentity(raw)
+	p.claimed[hash] = true
+	for _, target := range []string{"/registry.json?key=" + raw, "/registry.json?key=" + hash} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		if got := p.registryKeyID(req); got != hash {
+			t.Fatalf("%s resolved to %q, want %q", target, got, hash)
+		}
+	}
+	req := httptest.NewRequest(http.MethodGet, "/registry.json", nil)
+	req.Header.Set("Authorization", "Bearer "+raw)
+	if got := p.registryKeyID(req); got != hash {
+		t.Fatalf("Bearer token resolved to %q, want %q", got, hash)
+	}
+	unknown := httptest.NewRequest(http.MethodGet, "/registry.json?key=sk-unknown", nil)
+	if got := p.registryKeyID(unknown); got != "" {
+		t.Fatalf("unknown key resolved to %q, want the instance scope", got)
 	}
 }

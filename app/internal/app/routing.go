@@ -110,7 +110,11 @@ type routingState struct {
 	// single-arg accessor and its ...For variant write the same state.
 	prefs    map[string]*routingPrefs
 	revision uint64
-	now      func() time.Time
+	// virtualBase resolves a key's virtual alias to its base model, for the
+	// routing data (endpoints, quality, benchmarks) that belongs to the base.
+	// Pins, refusals and controls stay keyed by the alias itself.
+	virtualBase func(keyID, model string) (string, bool)
+	now         func() time.Time
 }
 
 func newRoutingState(models map[string]providerConfig, pinTTL time.Duration) *routingState {
@@ -383,6 +387,47 @@ func (r *routingState) modelConfig(model string) (providerConfig, bool) {
 	defer r.mu.RUnlock()
 	provider, ok := r.models[model]
 	return provider, ok
+}
+
+// virtualBaseFor maps one key's virtual alias to its base model.
+func (r *routingState) virtualBaseFor(keyID, model string) (string, bool) {
+	if r.virtualBase == nil {
+		return "", false
+	}
+	return r.virtualBase(keyID, model)
+}
+
+// dataModel is the real model whose endpoints, quality, and benchmark pool a
+// request for model reads from.
+func (r *routingState) dataModel(keyID, model string) string {
+	if base, ok := r.virtualBaseFor(keyID, model); ok {
+		return base
+	}
+	return model
+}
+
+// configForLocked is the routing configuration governing model for keyID. A
+// virtual alias inherits its base model's provider order and flags but not the
+// base model's manual pin or refusal list: those belong to the alias itself.
+// The caller holds r.mu.
+func (r *routingState) configForLocked(keyID, model string) (providerConfig, bool) {
+	if cfg, ok := r.models[model]; ok {
+		return cfg, true
+	}
+	base, ok := r.virtualBaseFor(keyID, model)
+	if !ok {
+		return providerConfig{}, false
+	}
+	cfg, ok := r.models[base]
+	cfg.ManualPin = ""
+	cfg.Blocked = nil
+	return cfg, ok
+}
+
+func (r *routingState) configFor(keyID, model string) (providerConfig, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.configForLocked(keyID, model)
 }
 
 func (r *routingState) modelRevision(model string) uint64 {
@@ -673,7 +718,7 @@ func (r *routingState) markProviderUnavailableAndFailoverFor(keyID, model, provi
 	defer r.persistMu.Unlock()
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	cfg := r.models[model]
+	cfg, _ := r.configForLocked(keyID, model)
 	pins := r.pinsForLocked(keyID)
 	pending := r.pendingForLocked(keyID)
 	pin, pinned := pins[model]
@@ -953,7 +998,7 @@ func (r *routingState) providers(model string, observed []string) []string {
 }
 
 func (r *routingState) providersFor(keyID, model string, observed []string) []string {
-	configured, _ := r.modelConfig(model)
+	configured, _ := r.configFor(keyID, model)
 	base := configured.Order
 	if len(base) == 0 {
 		base = configured.Only
@@ -968,7 +1013,7 @@ func (r *routingState) providersFor(keyID, model string, observed []string) []st
 	// when available so the TUI shows the same order as a manual `r` refresh.
 	// Fall back to observation order only when the catalog hasn't been
 	// fetched yet.
-	if ranked := r.rankedTagsFromCache(model); len(ranked) > 0 {
+	if ranked := r.rankedTagsFromCache(r.dataModel(keyID, model)); len(ranked) > 0 {
 		return includeProvider(ranked, r.pinnedProviderFor(keyID, model))
 	}
 	providers := append([]string(nil), observed...)
