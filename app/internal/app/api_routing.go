@@ -98,6 +98,20 @@ func (a *managementAPI) routingModels() []string {
 	return ids
 }
 
+// routingModelsForKey is the Routing page's model list for one key: every real
+// model plus that key's virtual aliases, which are routed and pinned like any
+// other model.
+func (a *managementAPI) routingModelsForKey(keyID string) []string {
+	ids := a.routingModels()
+	for _, entry := range a.p.keyStats(keyID).virtualModelsSnapshot() {
+		if !containsString(ids, entry.Model) {
+			ids = append(ids, entry.Model)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 // providerQuality reads the cached OpenRouter scores for model. A missing or
 // stale entry is refreshed in the background so the table fills in on a later
 // poll; blocking the request on that round trip would let one slow fetch stall
@@ -191,7 +205,7 @@ func (a *managementAPI) measuredFor(snap statsSnapshot, model, provider string, 
 	cutoff := now.Add(-measuredMetricsTTL)
 	newest := time.Time{}
 	for _, record := range snap.MetricsRecords {
-		if record.Model != model || record.Provider != provider || record.Benchmark || record.apiError() || record.Time.Before(cutoff) {
+		if record.routingModel() != model || record.Provider != provider || record.Benchmark || record.apiError() || record.Time.Before(cutoff) {
 			continue
 		}
 		if record.Time.After(newest) {
@@ -242,25 +256,29 @@ func (a *managementAPI) autoPin(keyID, model string) (string, string) {
 // governs it, and a row per endpoint with its prices, its projected month, the
 // quality OpenRouter publishes for it, and the metrics orr measured itself.
 func (a *managementAPI) routingPayload(keyID, model string) (apiRoutingPayload, bool) {
-	if _, ok := a.p.routing.modelConfig(model); !ok {
+	if _, ok := a.p.routing.configFor(keyID, model); !ok {
 		return apiRoutingPayload{}, false
 	}
 	scope := a.p.keyStats(keyID)
 	snap := scope.snapshot()
+	baseModel := model
+	if entry, virtual := scope.virtualModel(model); virtual {
+		baseModel = entry.Base
+	}
 	observed := snap.Observed[model]
 	providers := a.p.routing.providersFor(keyID, model, observed)
 	active := a.p.routing.activeFor(keyID, model, observed)
 	blocked := a.p.routing.blockedProvidersFor(keyID, model)
-	quality, qualityPending := a.providerQuality(model)
+	quality, qualityPending := a.providerQuality(baseModel)
 	auto, autoTTL := a.autoPin(keyID, model)
 
-	cachedEndpoints, endpointsPending := a.providerEndpoints(model)
+	cachedEndpoints, endpointsPending := a.providerEndpoints(baseModel)
 	endpoints := make(map[string]endpointMeta, len(cachedEndpoints))
 	for _, endpoint := range cachedEndpoints {
 		endpoints[endpoint.Tag] = endpoint
 	}
 	locations, locationsPending := a.providerLocationCache()
-	benchmarkAll, benchmarking := a.benchmarkRunning(model)
+	benchmarkAll, benchmarking := a.benchmarkRunning(baseModel)
 	rate := newPredictionRate(float64(predictionWorkloadSteps[defaultPredictionWorkloadStep]))
 	now := a.p.now()
 	cutoff := now.Add(-measuredMetricsTTL)
@@ -268,7 +286,7 @@ func (a *managementAPI) routingPayload(keyID, model string) (apiRoutingPayload, 
 	// key's traffic, so a provider test or client traffic one user generated is
 	// visible to all rather than only to the key that produced it. Benchmark
 	// pings are orr's own probes, so they never count toward the error rates.
-	measured := a.p.scopes.measurementSnapshot(model)
+	measured := a.p.scopes.measurementSnapshot(baseModel)
 	records := make(map[string][]requestRecord, len(providers))
 	for _, record := range measured.WindowRecords {
 		if record.Benchmark || record.Provider == "" {
@@ -306,7 +324,7 @@ func (a *managementAPI) routingPayload(keyID, model string) (apiRoutingPayload, 
 		} else {
 			// Measurements of an endpoint the account cannot route to no longer
 			// describe an available route, so the table blanks them.
-			mtp, mlat := a.measuredFor(measured, model, provider, now)
+			mtp, mlat := a.measuredFor(measured, baseModel, provider, now)
 			row.Mtp = optionalMeasurement(mtp)
 			row.Mlat = optionalMeasurement(mlat)
 			apiRate, toolRate := groupErrorRateValues(records[provider])
@@ -336,7 +354,7 @@ func (a *managementAPI) routingPayload(keyID, model string) (apiRoutingPayload, 
 
 	return apiRoutingPayload{
 		Model:            model,
-		Models:           a.routingModels(),
+		Models:           a.routingModelsForKey(keyID),
 		Favorites:        scope.favoritesSnapshot(),
 		PredictionTokens: predictionWorkloadSteps[defaultPredictionWorkloadStep],
 		Pin:              optionalString(active),
@@ -344,7 +362,7 @@ func (a *managementAPI) routingPayload(keyID, model string) (apiRoutingPayload, 
 		Auto:             optionalString(auto),
 		AutoTTL:          autoTTL,
 		TimeWeight:       timeWeightLabel(a.p.routing.currentTimeWeightFor(keyID)),
-		Refreshing:       a.refreshRunning(model),
+		Refreshing:       a.refreshRunning(baseModel),
 		EndpointsPending: endpointsPending,
 		QualityPending:   qualityPending,
 		LocationsPending: locationsPending,
@@ -376,7 +394,8 @@ func (a *managementAPI) serveActiveModels(w http.ResponseWriter, r *http.Request
 	}
 	models := make([]apiModelActivity, 0)
 	if key != "" {
-		entries := activeModelActivity(a.p.keyStats(key).snapshot(), a.p.now())
+		scope := a.p.keyStats(key)
+		entries := activeModelActivity(scope.snapshot(), a.p.now())
 		for _, entry := range entries {
 			models = append(models, apiModelActivity{
 				Model:    entry.Model,
@@ -436,11 +455,11 @@ func (a *managementAPI) serveRouting(w http.ResponseWriter, r *http.Request) {
 	if keyID == "" {
 		// No key selected: the catalog still helps the page pick one, but no
 		// provider state belongs to nobody.
-		apiJSON(w, 200, apiRoutingPayload{Model: model, Models: a.routingModels(), Favorites: []string{}, Rows: []apiRoutingRow{}})
+		apiJSON(w, 200, apiRoutingPayload{Model: model, Models: a.routingModelsForKey(keyID), Favorites: []string{}, Rows: []apiRoutingRow{}})
 		return
 	}
 	if model == "" {
-		models := a.routingModels()
+		models := a.routingModelsForKey(keyID)
 		if len(models) == 0 {
 			// An empty catalog still answers with an empty list, never a null one:
 			// the picker maps over it, and a null unmounts the whole page.
@@ -586,13 +605,68 @@ func (a *managementAPI) serveDegradation(w http.ResponseWriter, r *http.Request)
 // serveFavorites stars or unstars one model for the key. Favorites are a
 // per-key preference the Routing page reads back on its next poll, so the write
 // is persisted immediately rather than waiting for the periodic stats save.
+// serveClientModels reads or edits the key's client shortlist. When the list is
+// non-empty the proxy filters GET /v1/models to it; an empty list keeps the
+// upstream passthrough, so a key that never used this setting sees no change.
+func (a *managementAPI) serveClientModels(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		keyID, ok := a.requestedKey(r)
+		if !ok {
+			writeError(w, 404, "unknown key")
+			return
+		}
+		models := a.p.keyStats(keyID).clientModelsSnapshot()
+		if models == nil {
+			// An absent shortlist is an empty list on the wire, never null: the
+			// dashboard treats a null payload as "still loading".
+			models = []string{}
+		}
+		apiJSON(w, 200, map[string]any{"models": models})
+		return
+	}
+	keyID, ok := a.requestedKey(r)
+	if !ok {
+		writeError(w, 404, "unknown key")
+		return
+	}
+	if keyID == "" {
+		writeError(w, 400, "a key parameter is required")
+		return
+	}
+	var body struct {
+		Model   string `json:"model"`
+		Enabled bool   `json:"enabled"`
+	}
+	if status, message := decodeJSONBody(w, r, &body); status != 0 {
+		writeError(w, status, message)
+		return
+	}
+	if _, ok := a.p.routing.configFor(keyID, body.Model); !ok {
+		writeError(w, 400, "unknown model")
+		return
+	}
+	st := a.p.keyStats(keyID)
+	st.virtualEditMu.Lock()
+	defer st.virtualEditMu.Unlock()
+	previousIndex, existed := st.clientModelPosition(body.Model)
+	models := st.setClientModel(body.Model, body.Enabled)
+	if db := a.p.cfg.db; db != nil {
+		rollback := func() { st.rollbackClientModelEdit(body.Model, previousIndex, existed) }
+		if err := st.saveWithRollback(db, rollback); err != nil {
+			writeError(w, 500, "could not persist client models")
+			return
+		}
+	}
+	apiJSON(w, 200, map[string]any{"models": models})
+}
+
 func (a *managementAPI) serveFavorites(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Model    string `json:"model"`
 		Favorite bool   `json:"favorite"`
 	}
 	a.controlUpdate(w, r, &body, "could not persist favorites", func(keyID string, st *stats) (any, bool) {
-		if _, ok := a.p.routing.modelConfig(body.Model); !ok {
+		if _, ok := a.p.routing.configFor(keyID, body.Model); !ok {
 			writeError(w, 400, "unknown model")
 			return nil, false
 		}

@@ -121,6 +121,13 @@ export interface ProviderRow {
   testing: boolean;
 }
 
+/** A per-key alias that resolves to a base model; its provider is controlled
+ *  through the normal Routing page. */
+export interface VirtualModel {
+  model: string;
+  base: string;
+}
+
 export interface RoutingData {
   model: string;
   models: string[];
@@ -172,6 +179,7 @@ export interface LogRecord {
   ts: string; // RFC3339, for ordering and session windows
   key: string; // API key the request arrived on
   model: string;
+  routeModel?: string; // base model a virtual alias was sent to
   provider: string;
   reason?: string; // reasoning effort requested
   guard?: string; // guard outcome cell, e.g. "blk out:hf .97"

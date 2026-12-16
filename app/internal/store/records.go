@@ -22,6 +22,7 @@ type RequestRecord struct {
 	Method           string
 	Path             string
 	Model            string
+	RouteModel       string
 	Provider         string
 	Status           int
 	Duration         time.Duration
@@ -58,7 +59,7 @@ type RequestRecord struct {
 
 // requestRecordColumns is the insert and select column list, kept in one place
 // so the two orderings cannot drift apart.
-const requestRecordColumns = `at, method, path, model, provider, status, duration_us, ttft_us,
+const requestRecordColumns = `at, method, path, model, route_model, provider, status, duration_us, ttft_us,
 	prompt_tokens, completion_tokens, reasoning_tokens, reasoning_effort, cached_tokens,
 	cache_write_tokens, cost, err, tool_calls, benchmark, blocked, blocked_reason, loop,
 	loop_aborted, loop_recovered, loop_period, loop_repeat, guard_phase, guard_rail,
@@ -97,7 +98,7 @@ func scanRequestRecord(rows *sql.Rows) (RequestRecord, error) {
 		guardBlocked, guardObserved, guardUnavailable, guardSkipped   int64
 	)
 	if err := rows.Scan(
-		&at, &record.Method, &record.Path, &record.Model, &record.Provider, &record.Status,
+		&at, &record.Method, &record.Path, &record.Model, &record.RouteModel, &record.Provider, &record.Status,
 		&durationUs, &ttftUs, &record.PromptTokens, &record.CompletionTokens, &record.ReasoningTokens,
 		&record.ReasoningEffort, &record.CachedTokens, &record.CacheWriteTokens, &record.Cost,
 		&errFlag, &record.ToolCalls, &benchmark, &blocked, &record.BlockedReason, &loop,
@@ -126,7 +127,7 @@ func scanRequestRecord(rows *sql.Rows) (RequestRecord, error) {
 }
 
 // requestRecordInsertChunk is how many rows one INSERT carries. Postgres caps a
-// statement at 65535 bind parameters; 37 columns a row puts the ceiling at 1771,
+// statement at 65535 bind parameters; 38 columns a row puts the ceiling at 1724,
 // so 500 leaves ample headroom while cutting a ring's 5000 round trips to ten.
 const requestRecordInsertChunk = 500
 
@@ -135,7 +136,7 @@ const requestRecordInsertChunk = 500
 // belongs to are written together or not at all. Rows go in batched multi-row
 // INSERTs — one round trip per requestRecordInsertChunk rows, not one per row.
 func saveRequestRecords(tx *sql.Tx, records []RequestRecord) error {
-	const cols = 37
+	const cols = 38
 	for start := 0; start < len(records); start += requestRecordInsertChunk {
 		end := start + requestRecordInsertChunk
 		if end > len(records) {
@@ -171,7 +172,7 @@ func saveRequestRecords(tx *sql.Tx, records []RequestRecord) error {
 // requestRecordValues lists one record's columns in requestRecordColumns order.
 func requestRecordValues(record RequestRecord) []any {
 	return []any{
-		encodeTime(record.Time), record.Method, record.Path, record.Model, record.Provider, record.Status,
+		encodeTime(record.Time), record.Method, record.Path, record.Model, record.RouteModel, record.Provider, record.Status,
 		record.Duration.Microseconds(), record.TTFT.Microseconds(), record.PromptTokens,
 		record.CompletionTokens, record.ReasoningTokens, record.ReasoningEffort, record.CachedTokens,
 		record.CacheWriteTokens, record.Cost, boolAsInt(record.Err), record.ToolCalls,

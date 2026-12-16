@@ -22,6 +22,13 @@ type Sample struct {
 	TTFTMs float64
 }
 
+// VirtualModel is one per-key alias: a client-facing model id that resolves to
+// a base model.
+type VirtualModel struct {
+	Model string
+	Base  string
+}
+
 // Stats is one key's aggregate measurement state: what the key has served, what
 // it has pinned, how it routes, and the retained request log its dashboard is
 // derived from. KeyID is the salted hash of the API key ("" is the instance's
@@ -43,7 +50,13 @@ type Stats struct {
 	Degradation      *bool
 	PredictionTokens *int64
 	// Favorites is the models this key starred, in the order they were added.
-	Favorites        []string
+	Favorites []string
+	// ClientModels is the shortlist GET /v1/models is filtered to, in the order
+	// it was built. Empty means the upstream list is passed through.
+	ClientModels []string
+	// VirtualModels are the key's client-facing aliases, in the order they were
+	// created.
+	VirtualModels    []VirtualModel
 	BenchmarkSamples map[string]map[string][]Sample
 	Requests         []RequestRecord
 }
@@ -76,6 +89,12 @@ func (s *Store) LoadStatsForKey(keyID string) (Stats, error) {
 		return Stats{}, err
 	}
 	if err := s.loadFavorites(&stats); err != nil {
+		return Stats{}, err
+	}
+	if err := s.loadClientModels(&stats); err != nil {
+		return Stats{}, err
+	}
+	if err := s.loadVirtualModels(&stats); err != nil {
 		return Stats{}, err
 	}
 	if err := s.loadRuns("benchmark_runs", stats.KeyID, stats.BenchmarkRuns); err != nil {
@@ -216,6 +235,47 @@ func (s *Store) loadFavorites(stats *Stats) error {
 	return nil
 }
 
+// loadClientModels reads one key's GET /v1/models shortlist in the order it was
+// built.
+func (s *Store) loadClientModels(stats *Stats) error {
+	rows, err := s.db.Query(`SELECT model FROM key_client_models WHERE key_id = $1 ORDER BY position`, stats.KeyID)
+	if err != nil {
+		return fmt.Errorf("read key_client_models: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var model string
+		if err := rows.Scan(&model); err != nil {
+			return fmt.Errorf("scan key_client_models: %w", err)
+		}
+		stats.ClientModels = append(stats.ClientModels, model)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read key_client_models: %w", err)
+	}
+	return nil
+}
+
+// loadVirtualModels reads one key's virtual model aliases in creation order.
+func (s *Store) loadVirtualModels(stats *Stats) error {
+	rows, err := s.db.Query(`SELECT model, base FROM key_virtual_models WHERE key_id = $1 ORDER BY position`, stats.KeyID)
+	if err != nil {
+		return fmt.Errorf("read key_virtual_models: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var entry VirtualModel
+		if err := rows.Scan(&entry.Model, &entry.Base); err != nil {
+			return fmt.Errorf("scan key_virtual_models: %w", err)
+		}
+		stats.VirtualModels = append(stats.VirtualModels, entry)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("read key_virtual_models: %w", err)
+	}
+	return nil
+}
+
 func (s *Store) loadRuns(table, keyID string, target map[string]time.Time) error {
 	rows, err := s.db.Query(fmt.Sprintf(`SELECT model, ran_at FROM %s WHERE key_id = $1`, table), keyID)
 	if err != nil {
@@ -273,7 +333,7 @@ func (s *Store) SaveStats(stats Stats) error {
 	}
 	defer tx.Rollback()
 
-	for _, table := range []string{"key_daily", "key_pins", "key_favorites", "key_settings", "benchmark_runs", "recovery_runs", "benchmark_samples", "request_records"} {
+	for _, table := range []string{"key_daily", "key_pins", "key_favorites", "key_client_models", "key_virtual_models", "key_settings", "benchmark_runs", "recovery_runs", "benchmark_samples", "request_records"} {
 		if _, err := tx.Exec("DELETE FROM "+table+" WHERE key_id = $1", stats.KeyID); err != nil {
 			return fmt.Errorf("clear %s: %w", table, err)
 		}
@@ -299,6 +359,18 @@ func (s *Store) SaveStats(stats Stats) error {
 		if _, err := tx.Exec(`INSERT INTO key_favorites (key_id, model, position) VALUES ($1, $2, $3)`,
 			stats.KeyID, model, position); err != nil {
 			return fmt.Errorf("write key_favorites: %w", err)
+		}
+	}
+	for position, model := range stats.ClientModels {
+		if _, err := tx.Exec(`INSERT INTO key_client_models (key_id, model, position) VALUES ($1, $2, $3)`,
+			stats.KeyID, model, position); err != nil {
+			return fmt.Errorf("write key_client_models: %w", err)
+		}
+	}
+	for position, entry := range stats.VirtualModels {
+		if _, err := tx.Exec(`INSERT INTO key_virtual_models (key_id, model, base, position) VALUES ($1, $2, $3, $4)`,
+			stats.KeyID, entry.Model, entry.Base, position); err != nil {
+			return fmt.Errorf("write key_virtual_models: %w", err)
 		}
 	}
 	if err := saveRuns(tx, "benchmark_runs", stats.KeyID, stats.BenchmarkRuns); err != nil {

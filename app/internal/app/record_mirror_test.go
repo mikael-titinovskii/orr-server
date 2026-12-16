@@ -29,3 +29,11 @@ func TestRequestRecordMirrorsStoreRecord(t *testing.T) {
 		}
 	}
 }
+
+func TestRequestRecordRoundTripsRouteModel(t *testing.T) {
+	in := requestRecord{KeyID: "k", Model: "orr/ds-alias", RouteModel: "deepseek/deepseek-chat"}
+	out := fromStoreRecord(toStoreRecord(in))
+	if out.RouteModel != in.RouteModel || out.Model != in.Model {
+		t.Fatalf("route model round trip = %+v, want %+v", out, in)
+	}
+}

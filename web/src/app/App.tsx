@@ -4,6 +4,7 @@ import { DEFAULT_NAV_ID, NAV, resolveNavId, titleFor } from "./nav";
 import { AppStateProvider, useGuardrailAttention, useSession } from "../state/app";
 import { Routing } from "../features/routing/Routing";
 import { Models } from "../features/models/Models";
+import { ClientModels } from "../features/clientModels/ClientModels";
 import { Expenses } from "../features/expenses/Expenses";
 import { Log } from "../features/log/Log";
 import { Guardrails } from "../features/guardrails/Guardrails";
@@ -107,6 +108,7 @@ function readHash(): string {
 const PAGES: Record<string, ComponentType | undefined> = {
   routing: Routing,
   models: Models,
+  "client-models": ClientModels,
   expenses: Expenses,
   log: Log,
   guardrails: Guardrails,

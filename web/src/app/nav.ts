@@ -11,11 +11,12 @@ export interface NavItem {
 
 export const NAV: NavItem[] = [
   { id: "routing", label: "Routing" },
-  { id: "models", label: "Models stats" },
+  { id: "client-models", label: "Client models" },
   { id: "expenses", label: "Expenses" },
   { id: "log", label: "Log" },
   { id: "guardrails", label: "Guardrails" },
   { id: "rulesets", label: "Rule sets" },
+  { id: "models", label: "Models stats" },
   { id: "tools", label: "Tools", children: [{ id: "stopwatch", label: "Stopwatch" }] },
   {
     id: "settings",

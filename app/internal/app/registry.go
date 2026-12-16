@@ -36,6 +36,13 @@ type modelRegistry struct {
 	// refreshes from it. Two deployments of orr set it apart when one client
 	// syncs both, instead of each doc overwriting the other's provider.
 	providerID string
+	// shortlist resolves the models a fetch may advertise: the requesting key's
+	// client shortlist. An empty result leaves the full catalog in place. It is
+	// applied per request so the cached document stays shared.
+	shortlist func(*http.Request) []string
+	// virtuals resolves the key's virtual aliases, which are appended to the
+	// advertised catalog as copies of their base model entries.
+	virtuals func(*http.Request) []virtualModel
 
 	mu       sync.Mutex
 	document registryDocument
@@ -139,6 +146,19 @@ func (r *modelRegistry) ServeJSON(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadGateway, "OpenRouter catalog unavailable")
 		return
 	}
+	// A key's shortlist narrows what kimi-code imports and keeps on refresh.
+	// The cached document is never mutated, so other keys still see the rest.
+	full := doc
+	if r.shortlist != nil {
+		if models := r.shortlist(req); len(models) > 0 {
+			doc = doc.withShortlist(models)
+		}
+	}
+	if r.virtuals != nil {
+		if virtuals := r.virtuals(req); len(virtuals) > 0 {
+			doc = doc.withVirtualModels(full, r.providerID, virtuals)
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if req.Method == http.MethodHead {
 		return
@@ -211,6 +231,87 @@ func (r *modelRegistry) fetch(ctx context.Context) (registryDocument, error) {
 		Models: models,
 	}
 	return registryDocument{r.providerID: provider}, nil
+}
+
+// withShortlist returns a copy of the document whose providers advertise only
+// the listed models. The provider entry itself (id, api, type) is kept, so an
+// empty match still describes a valid provider with no models rather than
+// dropping the provider kimi-code is refreshing.
+func (d registryDocument) withShortlist(shortlist []string) registryDocument {
+	allowed := make(map[string]bool, len(shortlist))
+	for _, model := range shortlist {
+		allowed[model] = true
+	}
+	filtered := make(registryDocument, len(d))
+	for id, provider := range d {
+		models := make(map[string]registryModel, len(provider.Models))
+		for modelID, model := range provider.Models {
+			if allowed[modelID] {
+				models[modelID] = model
+			}
+		}
+		provider.Models = models
+		filtered[id] = provider
+	}
+	return filtered
+}
+
+// withVirtualModels appends the key's virtual aliases to the advertised
+// document. Each alias copies its base model's entry from the unfiltered
+// catalog — so a shortlist that hides the base does not hide the alias — and
+// takes the alias as its id and display name.
+func (d registryDocument) withVirtualModels(base registryDocument, providerID string, virtuals []virtualModel) registryDocument {
+	if len(virtuals) == 0 {
+		return d
+	}
+	provider, ok := d[providerID]
+	if !ok {
+		template, found := base[providerID]
+		if !found {
+			return d
+		}
+		provider = registryProvider{
+			ID:     template.ID,
+			Name:   template.Name,
+			API:    template.API,
+			Type:   template.Type,
+			Models: map[string]registryModel{},
+		}
+	}
+	models := make(map[string]registryModel, len(provider.Models)+len(virtuals))
+	for id, model := range provider.Models {
+		models[id] = model
+	}
+	for _, entry := range virtuals {
+		model, found := findRegistryModel(base, providerID, entry.Base)
+		if !found {
+			model = registryModel{Name: entry.Model}
+		}
+		model.ID = entry.Model
+		model.Name = entry.Model
+		models[entry.Model] = model
+	}
+	provider.Models = models
+	out := make(registryDocument, len(d))
+	for id, entry := range d {
+		out[id] = entry
+	}
+	out[providerID] = provider
+	return out
+}
+
+func findRegistryModel(doc registryDocument, preferredProvider, model string) (registryModel, bool) {
+	if provider, ok := doc[preferredProvider]; ok {
+		if entry, found := provider.Models[model]; found {
+			return entry, true
+		}
+	}
+	for _, provider := range doc {
+		if entry, found := provider.Models[model]; found {
+			return entry, true
+		}
+	}
+	return registryModel{}, false
 }
 
 // registryCatalogEntry is the subset of an OpenRouter /api/v1/models catalog

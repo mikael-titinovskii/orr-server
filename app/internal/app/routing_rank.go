@@ -88,7 +88,7 @@ func newRequestProfile(records []requestRecord, model string, now time.Time) req
 	cacheWrites := make([]float64, 0, len(records))
 	completions := make([]float64, 0, len(records))
 	for _, record := range records {
-		if record.Model != model || record.Benchmark || record.Time.Before(cutoff) || record.apiError() {
+		if record.routingModel() != model || record.Benchmark || record.Time.Before(cutoff) || record.apiError() {
 			continue
 		}
 		if record.PromptTokens <= 0 && record.CompletionTokens <= 0 {

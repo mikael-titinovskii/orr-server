@@ -32,14 +32,29 @@ var diagnosticWindows = []time.Duration{
 	60 * time.Minute,
 }
 
+// routingModel is the real model whose routing state this request touches: the
+// base model for a virtual alias, the request model otherwise.
+func (r requestRecord) routingModel() string {
+	if r.RouteModel != "" {
+		return r.RouteModel
+	}
+	return r.Model
+}
+
 type requestRecord struct {
 	// KeyID is the API key the request arrived on. It scopes the record to the
 	// user's key and never reaches the log payload verbatim.
-	KeyID            string        `json:"-"`
-	Time             time.Time     `json:"time"`
-	Method           string        `json:"method"`
-	Path             string        `json:"path"`
-	Model            string        `json:"model"`
+	KeyID  string    `json:"-"`
+	Time   time.Time `json:"time"`
+	Method string    `json:"method"`
+	Path   string    `json:"path"`
+	Model  string    `json:"model"`
+	// RouteModel is the real model whose endpoints, pins, and measurements a
+	// virtual alias routes against. It is empty for ordinary requests, where
+	// Model is the route model too. It is persisted with the record so a
+	// repointed alias keeps its history, and it never reaches the log payload
+	// under this name.
+	RouteModel       string        `json:"-"`
 	Provider         string        `json:"provider"`
 	Status           int           `json:"status"`
 	Duration         time.Duration `json:"duration"`
@@ -304,9 +319,12 @@ const benchmarkSampleTTL = 7 * 24 * time.Hour
 type stats struct {
 	// keyID is the scope this instance holds: the salted hash of the API key,
 	// or "" for the instance's own key.
-	keyID            string
-	mu               sync.RWMutex
-	saveMu           sync.Mutex
+	keyID  string
+	mu     sync.RWMutex
+	saveMu sync.Mutex
+	// virtualEditMu serializes this key's virtual alias edits through their
+	// save/rollback, so a failed rollback cannot undo another edit's write.
+	virtualEditMu    sync.Mutex
 	records          []requestRecord
 	metricsRecords   []requestRecord
 	windowRecords    []requestRecord
@@ -339,8 +357,13 @@ type stats struct {
 	predictionTokens int64
 	// favorites is the models this key starred, in the order they were added.
 	favorites []string
-	inFlight  int
-	mutations uint64
+	// clientModels is the shortlist GET /v1/models is filtered to, in the order
+	// it was built. Empty keeps the upstream passthrough.
+	clientModels []string
+	// virtualModels are this key's client-facing aliases, in creation order.
+	virtualModels []virtualModel
+	inFlight      int
+	mutations     uint64
 	// savedMutations is the mutations count at the last successful save, so a
 	// scope with no traffic since then is skipped instead of rewriting its ring.
 	savedMutations uint64
@@ -456,6 +479,318 @@ func (s *stats) setFavorite(model string, favorite bool) []string {
 	s.favorites = next
 	s.mutations++
 	return append([]string(nil), next...)
+}
+
+// clientModelsSnapshot copies the key's client shortlist in the order it was
+// built.
+func (s *stats) clientModelsSnapshot() []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]string(nil), s.clientModels...)
+}
+
+// setClientModel adds model to the key's shortlist or removes it, keeping the
+// order the others were added in, and returns the resulting list.
+func (s *stats) setClientModel(model string, enabled bool) []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next := make([]string, 0, len(s.clientModels)+1)
+	for _, existing := range s.clientModels {
+		if existing != model {
+			next = append(next, existing)
+		}
+	}
+	if enabled {
+		next = append(next, model)
+	}
+	s.clientModels = next
+	s.mutations++
+	return append([]string(nil), next...)
+}
+
+// restoreClientModels puts back a previous shortlist after a failed save, so a
+// write that could not be persisted leaves memory matching the database.
+// clientModelPosition reports where model appears in the shortlist.
+func (s *stats) clientModelPosition(model string) (int, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i, existing := range s.clientModels {
+		if existing == model {
+			return i, true
+		}
+	}
+	return -1, false
+}
+
+// rollbackClientModelEdit undoes only this edit's change to model in the client
+// shortlist, restoring its previous position while preserving edits to other
+// models. Callers serialize shortlist and alias edits on virtualEditMu.
+func (s *stats) rollbackClientModelEdit(model string, previousIndex int, existed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]string, 0, len(s.clientModels)+1)
+	for _, existing := range s.clientModels {
+		if existing != model {
+			kept = append(kept, existing)
+		}
+	}
+	if existed {
+		if previousIndex < 0 {
+			previousIndex = 0
+		}
+		if previousIndex > len(kept) {
+			previousIndex = len(kept)
+		}
+		kept = append(kept, "")
+		copy(kept[previousIndex+1:], kept[previousIndex:])
+		kept[previousIndex] = model
+	}
+	s.clientModels = kept
+	s.mutations++
+}
+
+// virtualModelsSnapshot copies the key's virtual models in creation order.
+func (s *stats) virtualModelsSnapshot() []virtualModel {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return append([]virtualModel(nil), s.virtualModels...)
+}
+
+// virtualModel returns one alias by client-facing model id.
+func (s *stats) virtualModel(model string) (virtualModel, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for _, entry := range s.virtualModels {
+		if entry.Model == model {
+			return entry, true
+		}
+	}
+	return virtualModel{}, false
+}
+
+// setVirtualModel adds or updates one alias, keeping the creation order of the
+// others and returning the resulting list.
+func (s *stats) setVirtualModel(entry virtualModel) []virtualModel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.setVirtualModelLocked(entry)
+}
+
+func (s *stats) setVirtualModelLocked(entry virtualModel) []virtualModel {
+	replaced := false
+	for i := range s.virtualModels {
+		if s.virtualModels[i].Model == entry.Model {
+			s.virtualModels[i] = entry
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		s.virtualModels = append(s.virtualModels, entry)
+	}
+	s.mutations++
+	return append([]virtualModel(nil), s.virtualModels...)
+}
+
+// updateVirtualModel replaces the alias named previous in place, or upserts by
+// entry.Model when previous is empty. Renaming preserves the list position.
+func (s *stats) updateVirtualModel(previous string, entry virtualModel) []virtualModel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if previous != "" {
+		for i := range s.virtualModels {
+			if s.virtualModels[i].Model == previous {
+				s.virtualModels[i] = entry
+				s.mutations++
+				return append([]virtualModel(nil), s.virtualModels...)
+			}
+		}
+	}
+	return s.setVirtualModelLocked(entry)
+}
+
+// renameAliasReferences keeps favorites and the client shortlist pointing at a
+// renamed alias, and either moves the alias's persisted pin or drops it when
+// the base model changed.
+func (s *stats) renameAliasReferences(previous, next string, keepPin bool) {
+	if previous == "" || next == "" || previous == next {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	if !keepPin {
+		if _, ok := s.providerPins[previous]; ok {
+			delete(s.providerPins, previous)
+			changed = true
+		}
+		if _, ok := s.providerPins[next]; ok {
+			delete(s.providerPins, next)
+			changed = true
+		}
+	} else if pin, ok := s.providerPins[previous]; ok {
+		delete(s.providerPins, previous)
+		s.providerPins[next] = pin
+		changed = true
+	}
+	replace := func(list []string) []string {
+		for i, model := range list {
+			if model == previous {
+				list[i] = next
+				changed = true
+			}
+		}
+		return list
+	}
+	s.favorites = replace(s.favorites)
+	s.clientModels = replace(s.clientModels)
+	if changed {
+		s.mutations++
+	}
+}
+
+// pinForModel returns one model's persisted pin without copying the whole map.
+func (s *stats) pinForModel(model string) (persistedPin, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	pin, ok := s.providerPins[model]
+	return pin, ok
+}
+
+// restoreAliasPin puts back one model's pin captured before a failed alias
+// edit, leaving every other model's pin untouched.
+func (s *stats) restoreAliasPin(model string, pin persistedPin, had bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if had {
+		s.providerPins[model] = pin
+	} else {
+		delete(s.providerPins, model)
+	}
+	s.mutations++
+}
+
+// countModelInList counts how many entries in list name model.
+func countModelInList(list []string, model string) int {
+	count := 0
+	for _, entry := range list {
+		if entry == model {
+			count++
+		}
+	}
+	return count
+}
+
+// restoreRenamedReferences undoes only the previous→next replacement a failed
+// rename performed in favorites and the client shortlist, preserving concurrent
+// writes to other models.
+func (s *stats) restoreRenamedReferences(previous, next string, favoriteCount, clientCount int) {
+	revert := func(list []string, remaining int) []string {
+		if remaining <= 0 {
+			return list
+		}
+		for i, entry := range list {
+			if entry == next && remaining > 0 {
+				list[i] = previous
+				remaining--
+			}
+		}
+		return list
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.favorites = revert(s.favorites, favoriteCount)
+	s.clientModels = revert(s.clientModels, clientCount)
+	s.mutations++
+}
+
+// virtualModelAt returns one alias with its position in the list.
+func (s *stats) virtualModelAt(model string) (virtualModel, int, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	for i, entry := range s.virtualModels {
+		if entry.Model == model {
+			return entry, i, true
+		}
+	}
+	return virtualModel{}, -1, false
+}
+
+func insertVirtualModelAt(list []virtualModel, entry virtualModel, index int) []virtualModel {
+	if index < 0 {
+		index = 0
+	}
+	if index > len(list) {
+		index = len(list)
+	}
+	list = append(list, virtualModel{})
+	copy(list[index+1:], list[index:])
+	list[index] = entry
+	return list
+}
+
+// rollbackVirtualModelEdit undoes only this edit's alias-list change after a
+// failed save, leaving any alias another concurrent edit added or changed in
+// place. Alias edits hold the key's virtualEditMu through save and rollback, so
+// an entry matching newEntry can only be this edit's write.
+func (s *stats) rollbackVirtualModelEdit(oldModel, newModel string, oldEntry virtualModel, oldIndex int, oldExisted bool, newEntry virtualModel) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	removed := false
+	for i, entry := range s.virtualModels {
+		if entry.Model == newModel && entry == newEntry {
+			s.virtualModels = append(s.virtualModels[:i], s.virtualModels[i+1:]...)
+			removed = true
+			break
+		}
+	}
+	if oldExisted {
+		present := false
+		for _, entry := range s.virtualModels {
+			if entry.Model == oldModel {
+				present = true
+				break
+			}
+		}
+		if !present {
+			s.virtualModels = insertVirtualModelAt(s.virtualModels, oldEntry, oldIndex)
+			removed = true
+		}
+	}
+	if removed {
+		s.mutations++
+	}
+}
+
+// restoreDeletedVirtualModel puts back one alias after a failed delete, unless
+// a concurrent edit already recreated it.
+func (s *stats) restoreDeletedVirtualModel(entry virtualModel, index int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, existing := range s.virtualModels {
+		if existing.Model == entry.Model {
+			return
+		}
+	}
+	s.virtualModels = insertVirtualModelAt(s.virtualModels, entry, index)
+	s.mutations++
+}
+
+// deleteVirtualModel removes one alias and returns the resulting list.
+func (s *stats) deleteVirtualModel(model string) []virtualModel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := make([]virtualModel, 0, len(s.virtualModels))
+	for _, entry := range s.virtualModels {
+		if entry.Model != model {
+			kept = append(kept, entry)
+		}
+	}
+	if len(kept) != len(s.virtualModels) {
+		s.virtualModels = kept
+		s.mutations++
+	}
+	return append([]virtualModel(nil), s.virtualModels...)
 }
 
 func (s *stats) degradationValue() *bool {
@@ -589,12 +924,18 @@ func (s *stats) ingestLocked(record requestRecord, at time.Time) {
 	}
 	s.windowRecords = append(s.windowRecords, record)
 	if record.Model != "" && record.Provider != "" {
-		providers := s.observed[record.Model]
-		if providers == nil {
-			providers = make(map[string]struct{})
-			s.observed[record.Model] = providers
+		models := []string{record.Model}
+		if route := record.routingModel(); route != "" && route != record.Model {
+			models = append(models, route)
 		}
-		providers[record.Provider] = struct{}{}
+		for _, model := range models {
+			providers := s.observed[model]
+			if providers == nil {
+				providers = make(map[string]struct{})
+				s.observed[model] = providers
+			}
+			providers[record.Provider] = struct{}{}
+		}
 	}
 	s.pruneRingsLocked(at)
 }
@@ -732,12 +1073,12 @@ func (s *stats) measurementRecords(model string) (metrics, window []requestRecor
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, record := range s.metricsRecords {
-		if record.Model == model {
+		if record.routingModel() == model {
 			metrics = append(metrics, record)
 		}
 	}
 	for _, record := range s.windowRecords {
-		if record.Model == model {
+		if record.routingModel() == model {
 			window = append(window, record)
 		}
 	}
@@ -844,7 +1185,24 @@ func percentile(values []time.Duration, p float64) time.Duration {
 func (s *stats) save(db *store.Store) error {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
+	return s.saveLocked(db)
+}
 
+// saveWithRollback holds saveMu across the save and a failed save's rollback,
+// so no other writer can snapshot and persist the state the rollback undoes.
+func (s *stats) saveWithRollback(db *store.Store, rollback func()) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+	if err := s.saveLocked(db); err != nil {
+		if rollback != nil {
+			rollback()
+		}
+		return err
+	}
+	return nil
+}
+
+func (s *stats) saveLocked(db *store.Store) error {
 	s.mu.RLock()
 	mutations := s.mutations
 	if mutations == s.savedMutations {
@@ -870,6 +1228,8 @@ func (s *stats) save(db *store.Store) error {
 		BenchmarkSamples: make(map[string]map[string][]store.Sample, len(s.benchmarkSamples)),
 		Requests:         make([]store.RequestRecord, len(s.records)),
 		Favorites:        append([]string(nil), s.favorites...),
+		ClientModels:     append([]string(nil), s.clientModels...),
+		VirtualModels:    toStoreVirtualModels(s.virtualModels),
 	}
 	for i, record := range s.records {
 		stored := toStoreRecord(record)
@@ -1013,6 +1373,8 @@ func (s *stats) load(db *store.Store) error {
 		s.predictionTokens = *saved.PredictionTokens
 	}
 	s.favorites = append([]string(nil), saved.Favorites...)
+	s.clientModels = append([]string(nil), saved.ClientModels...)
+	s.virtualModels = fromStoreVirtualModels(saved.VirtualModels)
 	records := make([]requestRecord, len(saved.Requests))
 	for i, record := range saved.Requests {
 		records[i] = fromStoreRecord(record)
@@ -1034,6 +1396,7 @@ func toStoreRecord(record requestRecord) store.RequestRecord {
 		Method:           record.Method,
 		Path:             record.Path,
 		Model:            record.Model,
+		RouteModel:       record.RouteModel,
 		Provider:         record.Provider,
 		Status:           record.Status,
 		Duration:         record.Duration,
@@ -1076,6 +1439,7 @@ func fromStoreRecord(record store.RequestRecord) requestRecord {
 		Method:           record.Method,
 		Path:             record.Path,
 		Model:            record.Model,
+		RouteModel:       record.RouteModel,
 		Provider:         record.Provider,
 		Status:           record.Status,
 		Duration:         record.Duration,

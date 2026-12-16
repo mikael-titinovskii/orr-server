@@ -149,7 +149,7 @@ func (s *stats) degradationRecords(model, provider string, now time.Time, window
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, record := range s.windowRecords {
-		if record.Model != model || record.Provider != provider || !record.clientAnswer() {
+		if record.routingModel() != model || record.Provider != provider || !record.clientAnswer() {
 			continue
 		}
 		if !record.Time.Before(recentCutoff) {
@@ -157,7 +157,7 @@ func (s *stats) degradationRecords(model, provider string, now time.Time, window
 		}
 	}
 	for _, record := range s.metricsRecords {
-		if record.Model != model || record.Provider != provider || !record.clientAnswer() || record.apiError() {
+		if record.routingModel() != model || record.Provider != provider || !record.clientAnswer() || record.apiError() {
 			continue
 		}
 		if record.Time.Before(recentCutoff) && !record.Time.Before(baselineCutoff) {
@@ -177,7 +177,7 @@ func (s *stats) lastProvider(model string) string {
 	defer s.mu.RUnlock()
 	for i := len(s.records) - 1; i >= 0; i-- {
 		record := s.records[i]
-		if record.Model == model && record.Provider != "" && record.clientAnswer() {
+		if record.routingModel() == model && record.Provider != "" && record.clientAnswer() {
 			return record.Provider
 		}
 	}
@@ -221,15 +221,29 @@ func (p *proxy) checkDegradation(model string) (float64, bool) {
 }
 
 func (p *proxy) checkDegradationForKey(keyID, model string) (float64, bool) {
-	if model == "" || !p.routing.degradationEnabledFor(keyID) {
+	return p.checkDegradationFor(keyID, model, model)
+}
+
+// checkDegradationFor judges one key's traffic for dataModel. routeModel names
+// the pins to consult; for a virtual alias it differs from dataModel, so the
+// alias's own pin is respected while measurements and the benchmark come from
+// the base model.
+func (p *proxy) checkDegradationFor(keyID, routeModel, dataModel string) (float64, bool) {
+	if dataModel == "" || !p.routing.degradationEnabledFor(keyID) {
 		return 0, false
 	}
-	provider := p.degradationTargetFor(keyID, model)
+	if routeModel != dataModel && p.routing.manualPinFor(keyID, routeModel) {
+		return 0, false
+	}
+	provider := p.degradationTargetFor(keyID, routeModel)
+	if provider == "" && routeModel != dataModel {
+		provider = p.degradationTargetFor(keyID, dataModel)
+	}
 	if provider == "" {
 		return 0, false
 	}
 	now := p.now()
-	recent, baseline := p.keyStats(keyID).degradationRecords(model, provider, now, p.cfg.DegradationWindow)
+	recent, baseline := p.keyStats(keyID).degradationRecords(dataModel, provider, now, p.cfg.DegradationWindow)
 	if len(recent) < p.cfg.DegradationMinSamples {
 		return 0, false
 	}
@@ -237,12 +251,12 @@ func (p *proxy) checkDegradationForKey(keyID, model string) (float64, bool) {
 	if !ok || score >= p.cfg.DegradationThreshold {
 		return score, false
 	}
-	if !p.startDegradationBenchmark(model, provider) {
+	if !p.startDegradationBenchmark(dataModel, provider) {
 		return score, false
 	}
 	// One line, no prompts, keys, or bodies: the same policy as every other
 	// routing log.
-	log.Printf("degradation recovery: %s via %s at %.0f%% of baseline; refreshing providers", model, provider, score*100)
+	log.Printf("degradation recovery: %s via %s at %.0f%% of baseline; refreshing providers", dataModel, provider, score*100)
 	return score, true
 }
 
@@ -250,13 +264,14 @@ func (p *proxy) checkDegradationForKey(keyID, model string) (float64, bool) {
 // the decision reads the record the request path just stored.
 func (p *proxy) observeProviderDegradation(record requestRecord) {
 	keyID := p.scopedKey(record.KeyID)
-	if record.Model == "" || !p.routing.degradationEnabledFor(keyID) {
+	dataModel := record.routingModel()
+	if dataModel == "" || !p.routing.degradationEnabledFor(keyID) {
 		return
 	}
-	if !p.degradationDue(record.Model, p.now()) {
+	if !p.degradationDue(dataModel, p.now()) {
 		return
 	}
-	p.checkDegradationForKey(keyID, record.Model)
+	p.checkDegradationFor(keyID, record.Model, dataModel)
 }
 
 // degradationCooldownRemaining reports how much of the cooldown is left for

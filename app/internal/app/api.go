@@ -50,6 +50,10 @@ type apiJob struct {
 	ID    string `json:"id"`
 	Kind  string `json:"kind"`
 	Model string `json:"model"`
+	// RealModel is the base model captured when the job was submitted, so an
+	// alias renamed, repointed, or deleted mid-run cannot change the job's
+	// identity or cooldown key.
+	RealModel string `json:"-"`
 	// KeyID is the key scope that asked for the job. Two people testing the
 	// same model are distinct jobs, and only the owner may read one.
 	KeyID string `json:"-"`
@@ -93,7 +97,7 @@ func (a *managementAPI) model(keyID, id string) apiModel {
 // catalog of hundreds of models would otherwise copy the whole log that many
 // times for one request.
 func (a *managementAPI) modelWith(keyID, id string, snap statsSnapshot) apiModel {
-	cfg, _ := a.p.routing.modelConfig(id)
+	cfg, _ := a.p.routing.configFor(keyID, id)
 	manual := ""
 	if provider, isManual := a.p.routing.pinInfoFor(keyID, id); isManual {
 		manual = provider
@@ -147,6 +151,8 @@ var managementRoutes = map[string]route{
 	"weight":           {methods: "PUT", needsSession: true, handler: (*managementAPI).serveWeight},
 	"degradation":      {methods: "GET, PUT", needsSession: true, handler: (*managementAPI).serveDegradation},
 	"favorites":        {methods: "PUT", needsSession: true, handler: (*managementAPI).serveFavorites},
+	"client-models":    {methods: "GET, PUT", needsSession: true, handler: (*managementAPI).serveClientModels},
+	"virtual-models":   {methods: "GET, PUT, DELETE", needsSession: true, handler: (*managementAPI).serveVirtualModels},
 	"guardrails":       {methods: "GET", needsSession: true, handler: (*managementAPI).serveGuardrails},
 	"rulesets":         {methods: "GET", needsSession: true, handler: (*managementAPI).serveRuleSets},
 	"guardrails/allow": {methods: "POST, DELETE", needsSession: true, handler: (*managementAPI).guardrailsAllow},
@@ -194,13 +200,13 @@ func (a *managementAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeError(w, 400, "one author/model parameter is required")
 			return
 		}
-		if _, ok := a.p.routing.modelConfig(model); !ok {
-			writeError(w, 404, "unknown model")
-			return
-		}
 		keyID, keyOK := a.requestedKey(r)
 		if !keyOK {
 			writeError(w, 404, "unknown key")
+			return
+		}
+		if _, ok := a.p.routing.configFor(keyID, model); !ok {
+			writeError(w, 404, "unknown model")
 			return
 		}
 		route.modelHandler(a, w, r, keyID, model)
@@ -413,7 +419,7 @@ func (a *managementAPI) refreshRunning(model string) bool {
 	defer a.mu.Unlock()
 	for i := range a.jobs {
 		job := &a.jobs[i]
-		if job.Status == "running" && job.Kind == "refresh" && job.Model == model {
+		if job.Status == "running" && job.Kind == "refresh" && a.jobRealModel(*job) == model {
 			return true
 		}
 	}
@@ -431,7 +437,7 @@ func (a *managementAPI) benchmarkRunning(model string) (all bool, providers map[
 	providers = make(map[string]bool)
 	for i := range a.jobs {
 		job := &a.jobs[i]
-		if job.Status != "running" || job.Kind != "benchmarks" || job.Model != model {
+		if job.Status != "running" || job.Kind != "benchmarks" || a.jobRealModel(*job) != model {
 			continue
 		}
 		if job.Provider == "" {
@@ -570,6 +576,26 @@ func evictFinishedJobs(jobs []apiJob, cap int) []apiJob {
 	return jobs
 }
 
+// realModelFor resolves a model name to the real model a job measures: the base
+// model for a virtual alias, the model itself otherwise. Job gates, cooldowns,
+// and running indicators use it so an alias and its base share one slot.
+func (a *managementAPI) realModelFor(keyID, model string) string {
+	if a == nil || a.p == nil || a.p.routing == nil || a.p.scopes == nil {
+		return model
+	}
+	return a.p.routing.dataModel(keyID, model)
+}
+
+// jobRealModel is the base model a job was submitted for. It prefers the base
+// captured at submit time; jobs without one (tests, older in-memory jobs) fall
+// back to resolving the name now.
+func (a *managementAPI) jobRealModel(job apiJob) string {
+	if job.RealModel != "" {
+		return job.RealModel
+	}
+	return a.realModelFor(job.KeyID, job.Model)
+}
+
 func (a *managementAPI) submit(w http.ResponseWriter, keyID, model, kind, provider string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -577,6 +603,7 @@ func (a *managementAPI) submit(w http.ResponseWriter, keyID, model, kind, provid
 		writeError(w, 503, "server is shutting down")
 		return
 	}
+	realModel := a.realModelFor(keyID, model)
 	for _, job := range a.jobs {
 		if job.Status != "running" || job.KeyID != keyID {
 			continue
@@ -586,14 +613,14 @@ func (a *managementAPI) submit(w http.ResponseWriter, keyID, model, kind, provid
 			apiJSON(w, 202, job)
 			return
 		}
-		if job.Model == model && job.Provider == "" {
+		if a.jobRealModel(job) == realModel && job.Provider == "" {
 			// Something is already measuring every provider of this model.
 			writeError(w, 409, "another management job is running")
 			return
 		}
 	}
 	if kind == "benchmarks" && provider == "" {
-		if status, message, retryAfter := a.benchmarkGateLocked(model, time.Now().UTC()); status != 0 {
+		if status, message, retryAfter := a.benchmarkGateLocked(realModel, time.Now().UTC()); status != 0 {
 			if retryAfter > 0 {
 				w.Header().Set("Retry-After", strconv.FormatInt(int64((retryAfter+time.Second-1)/time.Second), 10))
 			}
@@ -602,7 +629,7 @@ func (a *managementAPI) submit(w http.ResponseWriter, keyID, model, kind, provid
 		}
 	}
 	a.nextID++
-	job := apiJob{ID: strconv.FormatUint(a.nextID, 10), KeyID: keyID, Model: model, Kind: kind, Provider: provider, Status: "running", CreatedAt: time.Now().UTC()}
+	job := apiJob{ID: strconv.FormatUint(a.nextID, 10), KeyID: keyID, Model: model, RealModel: realModel, Kind: kind, Provider: provider, Status: "running", CreatedAt: time.Now().UTC()}
 	a.jobs = evictFinishedJobs(a.jobs, apiJobRingCap)
 	a.jobs = append(a.jobs, job)
 	a.wg.Add(1)
@@ -623,7 +650,7 @@ func (a *managementAPI) run(job apiJob) {
 	defer a.mu.Unlock()
 	now := time.Now().UTC()
 	if job.Kind == "benchmarks" && job.Provider == "" {
-		a.recordBenchmarkCooldownLocked(job.Model, now)
+		a.recordBenchmarkCooldownLocked(a.jobRealModel(job), now)
 	}
 	for i := range a.jobs {
 		if a.jobs[i].ID != job.ID {
@@ -653,19 +680,21 @@ func (a *managementAPI) runRefresh(job apiJob) error {
 	defer a.p.refreshGate.release()
 	client := *a.p.client
 	client.Timeout = 30 * time.Second
-	return a.p.routing.refreshModelOrder(job.Model, &client, a.p.cfg.Upstream, a.p.cfg.openRouterKey(), a.p.cfg.UpdateMaxProviders, a.p.cfg.UpdateCacheOnly)
+	model := a.jobRealModel(job)
+	return a.p.routing.refreshModelOrder(model, &client, a.p.cfg.Upstream, a.p.cfg.openRouterKey(), a.p.cfg.UpdateMaxProviders, a.p.cfg.UpdateCacheOnly)
 }
 
 // runBenchmark measures one model's providers (or a single provider) and applies
 // the results. Like runRefresh, its error is logged rather than exposed.
 func (a *managementAPI) runBenchmark(job apiJob) error {
-	revision := a.p.routing.modelRevision(job.Model)
+	model := a.jobRealModel(job)
+	revision := a.p.routing.modelRevision(model)
 	providers := a.model(job.KeyID, job.Model).Providers
 	if job.Provider != "" {
 		providers = []string{job.Provider}
 	}
-	results, complete := a.p.benchmarkProviders(job.Model, providers, a.p.now().Add(manualBenchmarkBudget(len(providers))), false, manualBenchmarkConcurrency)
-	best, err := a.p.applyProviderTestResults(job.Model, results, revision)
+	results, complete := a.p.benchmarkProviders(model, providers, a.p.now().Add(manualBenchmarkBudget(len(providers))), false, manualBenchmarkConcurrency)
+	best, err := a.p.applyProviderTestResults(model, results, revision)
 	// The measurement is the instance's — it is taken with the instance key
 	// and shared — but the pin it justifies belongs to the key that asked, so
 	// that key adopts the freshly ranked winner. autoPinFor replaces a live

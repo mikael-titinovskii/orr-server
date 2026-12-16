@@ -20,7 +20,8 @@ const benchmarkModelCooldown = 10 * time.Second
 // hold a.mu.
 func (a *managementAPI) benchmarkGateLocked(model string, now time.Time) (status int, message string, retryAfter time.Duration) {
 	for _, job := range a.jobs {
-		if job.Status == "running" && job.Kind == "benchmarks" && job.Model == model && job.Provider == "" {
+		if job.Status == "running" && job.Kind == "benchmarks" && job.Provider == "" &&
+			a.jobRealModel(job) == model {
 			return 409, "another benchmark is already measuring this model", 0
 		}
 	}
